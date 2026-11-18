@@ -939,6 +939,9 @@ var EconomicAdvancedAgentWhiteList = map[string]bool{
 	"longcat":     true, // LongCat
 	"grok-build":  true, // Grok
 	"openclaw":    true, // OpenClaw
+	// v2.0.79 阶段DD：WorkBuddy（腾讯 CodeBuddy 系 AI IDE 客户端）
+	// 线上 UA：WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0
+	"workbuddy": true, // WorkBuddy
 }
 
 // IsAdvancedAgentToolName 判断 Agent 名称是否属于「高阶 Agent 工具白名单」。
@@ -1057,6 +1060,10 @@ var EconomicSyntheticSessionEligibleAgents = map[string]bool{
 	"grok-build":  true,
 	"openclaw":    true,
 	"openai/js":   true,
+	// v2.0.79 阶段DD：WorkBuddy 原生识别 X-Conversation-Id（对话级 UUID），
+	// 正常路径无需合成 session；此处作为「请求头缺失」场景的兜底，
+	// 避免退化到固定打第一个源站（失去负载均衡）。
+	"workbuddy": true,
 }
 
 // syntheticSessionEntry 缓存条目：session_id + 最后使用时间。

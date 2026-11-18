@@ -254,6 +254,11 @@ func (m *mockAgentToolRecognizer) CanTrigger(ua string) bool    { return m.canTr
 func (m *mockAgentToolRecognizer) Recognize(body []byte) string { return m.recognize }
 
 func TestRegisterAgentToolSessionRecognizer(t *testing.T) {
+	// 注册表是包级全局状态：mock 识别器对任意 UA 都命中，若不还原，
+	// 会污染同包内后续所有依赖 session 识别的用例（表现为恒定返回 mock 值）。
+	saved := agentToolSessionRecognizers
+	t.Cleanup(func() { agentToolSessionRecognizers = saved })
+
 	mock := &mockAgentToolRecognizer{
 		name:      "MockTool",
 		canTrig:   true,

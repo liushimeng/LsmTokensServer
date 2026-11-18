@@ -328,6 +328,51 @@ func parseSessionIDFromPromptCacheKey(body []byte) string {
 }
 
 // ============================================================================
+// WorkBuddy Agent 工具识别（v2.0.79 阶段DD）
+// ============================================================================
+//
+// WorkBuddy（腾讯 CodeBuddy 系 AI IDE 客户端）走 OpenAI 协议，每个「对话」
+// 携带一个稳定的 X-Conversation-Id（UUID 格式），同一对话的多轮请求共用该值；
+// 其余请求头都是逐请求 / 逐消息维度，不能用于会话聚合：
+//
+//	X-Conversation-Request-Id  逐轮变化
+//	X-Conversation-Message-Id  逐消息变化
+//	X-Request-Id / X-Trace-Id  逐请求变化
+//	Acp-Connection-Id          连接级（同一连接内多次请求同值，非对话级）
+//
+// 识别规则：
+//  1. User-Agent 含 "WorkBuddy"（大小写不敏感）
+//  2. 取 X-Conversation-Id，长度需 ≥ sessionIDMinHeaderLen
+//
+// 缺失 / 过短时返回 ""，交由「合成 session」（userName+modelName）兜底，
+// 保证请求仍能走 Session 粘性路由而不是退化成固定打第一个源站。
+//
+// ============================================================================
+
+// workBuddyUserAgentMarker WorkBuddy User-Agent 标识片段。
+const workBuddyUserAgentMarker = "workbuddy"
+
+// isWorkBuddyUserAgent 判断 User-Agent 是否属于 WorkBuddy 客户端。
+func isWorkBuddyUserAgent(userAgent string) bool {
+	return strings.Contains(strings.ToLower(userAgent), workBuddyUserAgentMarker)
+}
+
+// parseSessionIDFromWorkBuddyHeaders 从 WorkBuddy 请求头识别 session_id（对话级 UUID）。
+// headers 为 nil 或 UA 非 WorkBuddy 时返回 ""。
+func parseSessionIDFromWorkBuddyHeaders(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	if !isWorkBuddyUserAgent(headers.Get("User-Agent")) {
+		return ""
+	}
+	if v := strings.TrimSpace(headers.Get("X-Conversation-Id")); v != "" && len(v) >= sessionIDMinHeaderLen {
+		return v
+	}
+	return ""
+}
+
+// ============================================================================
 // OpenAI 协议 Session 识别（调度器）
 // ============================================================================
 //
@@ -359,7 +404,13 @@ func (r *openAISessionRecognizer) Recognize(body []byte, headers http.Header) st
 		return sid
 	}
 	// 2. v2.0.73：HTTP 头识别路径（借鉴 Switchyard header-first 策略）
-	//    2a. x-codex-turn-metadata JSON 头（Codex CLI 原生嵌套 JSON 头）
+	//    2a. WorkBuddy 专用头（v2.0.79 阶段DD：X-Conversation-Id 对话级 UUID）
+	//        放在所有通用头之前 —— WorkBuddy 不发送任何通用 session 头，
+	//        先取专用头可避免被后续通用头逻辑遮蔽。
+	if sid := parseSessionIDFromWorkBuddyHeaders(headers); sid != "" {
+		return sid
+	}
+	//    2b. x-codex-turn-metadata JSON 头（Codex CLI 原生嵌套 JSON 头）
 	if sid := parseSessionIDFromCodexTurnMetadata(headers); sid != "" {
 		return sid
 	}
@@ -436,6 +487,11 @@ func (r *anthropicSessionRecognizer) Recognize(body []byte, headers http.Header)
 	//    Claude Code CLI 发送 x-claude-code-session-id 头但不一定有 metadata.user_id，
 	//    因此头识别放在 body 之前以避免 body 解析提前返回空值遮蔽有效头。
 	if sid := parseSessionIDFromAnthropicHeaders(headers); sid != "" {
+		return sid
+	}
+	// 1.5 v2.0.79 阶段DD：WorkBuddy 专用头（X-Conversation-Id 对话级 UUID）。
+	//     WorkBuddy 亦存在走 Anthropic 协议端点的形态，故两条协议路径都接入。
+	if sid := parseSessionIDFromWorkBuddyHeaders(headers); sid != "" {
 		return sid
 	}
 	// 2. 协议级通用：metadata.user_id 内嵌 JSON（最常见路径）

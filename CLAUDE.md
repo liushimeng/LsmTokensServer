@@ -82,6 +82,8 @@ LsmTokensServer 是开源 AI Tokens 代理与管理服务，前后端分离架�
 
 **ChatAnalysis「Agent工具定义」**：列表列与详情块数据源均为交易表 `RequestTools` 字段（`request_tools`，请求体解析出的工具列表，逗号分隔）；详情块中该项独占一行、多行换行完整展示。
 
+**Session 识别（`ServerGo/recognizer/recognizer_session_id.go`）**：协议级识别器按协议分发——OpenAI 路径优先级为 Agent 工具级识别器（OpenClaw）→ WorkBuddy `X-Conversation-Id`（v2.0.79 阶段DD，UA 门控 + 长度 ≥10）→ Codex `x-codex-turn-metadata` → Grok 头 → 各 Agent 专用会话头（opencode/claude-code/aider/cline/cursor/copilot/kilo-code/windsurf）→ 通用 `X-Session-Id`/`Session-Id` → `metadata.user_id` 内嵌 JSON → `client_metadata` → `prompt_cache_key` → 顶层 `session_id`；Anthropic 路径为 Claude Code 头 / `anthropic-beta` session-id / 通用头 → `metadata.user_id` → 顶层。**识别失败时**：经济型算法按 `EconomicSyntheticSessionEligibleAgents` 合成 `self_generate_*` session（`userName+modelName` 维度，TTL 见 `agentSessionIdleTimeoutMinutes`），未命中合成名单则落 `unknown_session_id` 并可能退化为固定源站——新增 Agent 必须同时考虑「原生识别」与「合成兜底名单」两处（`models/agent_algorithm_economic.go` 的高阶 Agent 白名单 + 合成名单）。
+
 **服务质量监控页（`ClientWeb/src/pages/service-quality/`）**：统计窗口 / 趋势窗口 / 趋势指标三组筛选按钮与「全模型逐时段明细表」折叠状态均以 localStorage 记忆（key 前缀 `lsm:serviceQuality:`，按角色 `manager`/`user` 隔离，记忆纯函数见 `prefs.js`）；方案见 [`docs/项目迁移解决方案/源站模型服务质量监控逐时段明细矩阵与筛选记忆方案_20261023_101030.md`](docs/项目迁移解决方案/源站模型服务质量监控逐时段明细矩阵与筛选记忆方案_20261023_101030.md)。
 
 **DataTable 两套行内语义（勿混用）**：`collapsedIds + renderCollapsedRow` = 摘要行**替换**整行（AIRouteManage 紧凑摘要）；`expandedIds + renderExpandedRow` = 原数据行**保留**、详情在该行下方整行展开（ChatAnalysis 对话详情）。把展开集合传给 `collapsedIds` 会让数据行消失、收起入口不对称。

@@ -90,8 +90,8 @@
 | [`agent_algorithm.go`](agent_algorithm.go) | 算法策略类型定义与说明 | `GetAlgorithmName` |
 | [`agent_algorithm_stable.go`](agent_algorithm_stable.go) | 稳定型算法：滚动切换 + 连续 3 次错误转移 | `StableAlgorithmSelector` |
 | [`agent_algorithm_economic.go`](agent_algorithm_economic.go) | 经济型算法：Session 级别负载均衡 + livePool 消费语义 + 确定性哈希 | `EconomicAlgorithmSelector`, `SyncEconomicRouteEndpoints`, `hashSessionToEndpoint` |
-| [`recognizer_session_id.go`](recognizer_session_id.go) | v2.0.16 合并：Session 识别协议无关抽象层 + OpenAI/Anthropic 协议实现 + Agent 工具级识别 + OpenClaw 实现 | `SessionRecognizer`, `RecognizeSessionID`, `openAISessionRecognizer`, `anthropicSessionRecognizer`, `AgentToolSessionRecognizer`, `openClawSessionRecognizer` |
-| [`recognizer_agent_name.go`](recognizer_agent_name.go) | v2.0.16 迁移：Agent User-Agent 识别 | `RecognizeAgentTool` |
+| [`recognizer_session_id.go`](recognizer_session_id.go) | v2.0.16 合并：Session 识别协议无关抽象层 + OpenAI/Anthropic 协议实现 + Agent 工具级识别 + OpenClaw 实现；v2.0.79（阶段DD）新增 WorkBuddy 对话级 `X-Conversation-Id` 识别 | `SessionRecognizer`, `RecognizeSessionID`, `openAISessionRecognizer`, `anthropicSessionRecognizer`, `AgentToolSessionRecognizer`, `openClawSessionRecognizer`, `parseSessionIDFromWorkBuddyHeaders`, `isWorkBuddyUserAgent` |
+| [`recognizer_agent_name.go`](recognizer_agent_name.go) | v2.0.16 迁移：Agent User-Agent 识别；v2.0.79（阶段DD）新增 WorkBuddy 规范名 | `RecognizeAgentTool` |
 | [`recognizer_openai_function_call.go`](recognizer_openai_function_call.go) | v2.0.16 新增：OpenAI 协议 tools / tool_calls 解析 | `extractOpenAIToolNames`, `extractOpenAIToolCallsFromMessages` |
 | [`recognizer_anthropic_tool_call.go`](recognizer_anthropic_tool_call.go) | v2.0.16 新增：Anthropic 协议 tools 解析 | `extractAnthropicToolNames` |
 | [`temp_backfill_session_id.go`](temp_backfill_session_id.go) | v2.0.16 新增：SessionID 后台补全（临时文件） | `runSessionIDBackfill` |

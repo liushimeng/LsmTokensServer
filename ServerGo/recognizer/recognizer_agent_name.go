@@ -37,6 +37,10 @@ var knownAgentPrefixes = map[string]string{
 	"kilo-code":  "kilo-code",  // Kilo Code IDE
 	"kilo":       "kilo-code",  // Kilo Code 短名
 	"amp":        "amp",        // Amp (Sourcegraph)
+	// v2.0.79 阶段DD：WorkBuddy（腾讯 CodeBuddy 系 AI IDE 客户端）。
+	// UA 形如 "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"，
+	// 规范化后的规范名沿用线上历史数据的 "WorkBuddy"（大小写敏感，避免统计分裂）。
+	"workbuddy": "WorkBuddy",
 }
 
 // lookupKnownAgentPrefix 根据 name 查找已知 Agent 前缀映射。
