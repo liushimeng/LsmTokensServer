@@ -50,6 +50,8 @@
   "openClawSystemPrompt": "user",
   "transactionRetentionDays": 15,
   "agentSessionIdleTimeoutMinutes": 15,
+  "agentSyntheticSessionMaxMinutes": 20,
+  "agentSyntheticSessionMaxRequests": 120,
   "security": {
     "jwtSecret": "<your-random-jwt-secret-at-least-32-chars>",
     "managerUserName": "<your-manager-username>",

@@ -253,6 +253,17 @@ func loadFromBytes(data []byte) (*LsmTokensServerConfig, error) {
 	} else {
 		cfg.TransactionRetentionDays = getDefaultConfig().TransactionRetentionDays
 	}
+	// v2.0.76 阶段BD / v2.0.80 阶段DE: 合成 Session 相关参数读取
+	// 语义：>0 → 用户显式设置；0/负值/旧配置缺失 → 保持默认（由 validateAndFixConfig 兜底校验）
+	if raw.AgentSessionIdleTimeoutMinutes > 0 {
+		cfg.AgentSessionIdleTimeoutMinutes = raw.AgentSessionIdleTimeoutMinutes
+	}
+	if raw.AgentSyntheticSessionMaxMinutes > 0 {
+		cfg.AgentSyntheticSessionMaxMinutes = raw.AgentSyntheticSessionMaxMinutes
+	}
+	if raw.AgentSyntheticSessionMaxRequests > 0 {
+		cfg.AgentSyntheticSessionMaxRequests = raw.AgentSyntheticSessionMaxRequests
+	}
 	_ = validateAndFixConfig(cfg)
 	return cfg, nil
 }

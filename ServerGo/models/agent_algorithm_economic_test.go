@@ -1010,7 +1010,7 @@ func TestGetOrSynthesizeSessionID(t *testing.T) {
 	defer ResetSyntheticSessionCache()
 
 	// 首次调用：生成新 session_id
-	id1, ok1 := GetOrSynthesizeSessionID("alice", "gpt-4")
+	id1, ok1 := GetOrSynthesizeSessionID("alice", "gpt-4", "test-agent")
 	if !ok1 {
 		t.Fatal("first call should succeed")
 	}
@@ -1030,7 +1030,7 @@ func TestGetOrSynthesizeSessionID(t *testing.T) {
 	}
 
 	// 第二次调用：同一 key 返回相同 session_id（缓存复用）
-	id2, ok2 := GetOrSynthesizeSessionID("alice", "gpt-4")
+	id2, ok2 := GetOrSynthesizeSessionID("alice", "gpt-4", "test-agent")
 	if !ok2 {
 		t.Fatal("second call should succeed")
 	}
@@ -1039,7 +1039,7 @@ func TestGetOrSynthesizeSessionID(t *testing.T) {
 	}
 
 	// 不同 key 返回不同 session_id
-	id3, ok3 := GetOrSynthesizeSessionID("bob", "gpt-4")
+	id3, ok3 := GetOrSynthesizeSessionID("bob", "gpt-4", "test-agent")
 	if !ok3 {
 		t.Fatal("different key call should succeed")
 	}
@@ -1047,7 +1047,7 @@ func TestGetOrSynthesizeSessionID(t *testing.T) {
 		t.Errorf("different users should get different ids, both got %s", id1)
 	}
 
-	id4, ok4 := GetOrSynthesizeSessionID("alice", "claude-3")
+	id4, ok4 := GetOrSynthesizeSessionID("alice", "claude-3", "test-agent")
 	if !ok4 {
 		t.Fatal("different model call should succeed")
 	}
@@ -1060,13 +1060,13 @@ func TestGetOrSynthesizeSessionID_EmptyParams(t *testing.T) {
 	ResetSyntheticSessionCache()
 	defer ResetSyntheticSessionCache()
 
-	if _, ok := GetOrSynthesizeSessionID("", "gpt-4"); ok {
+	if _, ok := GetOrSynthesizeSessionID("", "gpt-4", "test-agent"); ok {
 		t.Error("empty userName should return false")
 	}
-	if _, ok := GetOrSynthesizeSessionID("alice", ""); ok {
+	if _, ok := GetOrSynthesizeSessionID("alice", "", "test-agent"); ok {
 		t.Error("empty modelName should return false")
 	}
-	if _, ok := GetOrSynthesizeSessionID("", ""); ok {
+	if _, ok := GetOrSynthesizeSessionID("", "", "test-agent"); ok {
 		t.Error("both empty should return false")
 	}
 }
@@ -1077,14 +1077,14 @@ func TestGetOrSynthesizeSessionID_TTLExpiry(t *testing.T) {
 
 	// 手动注入一个已过期的缓存条目
 	syntheticSessionCacheMu.Lock()
-	syntheticSessionCache["expired_user|model"] = &syntheticSessionEntry{
+	syntheticSessionCache["expired_user|model|test-agent"] = &syntheticSessionEntry{
 		SessionID: "old_session_id_0000000000",
 		LastUsed:  time.Now().Add(-EconomicSyntheticSessionTTL - time.Minute),
 	}
 	syntheticSessionCacheMu.Unlock()
 
 	// 过期后应生成新的 session_id
-	id, ok := GetOrSynthesizeSessionID("expired_user", "model")
+	id, ok := GetOrSynthesizeSessionID("expired_user", "model", "test-agent")
 	if !ok {
 		t.Fatal("should succeed after expiry")
 	}
@@ -1106,7 +1106,7 @@ func TestSyntheticSessionIDPrefixFormat(t *testing.T) {
 	ResetSyntheticSessionCache()
 	defer ResetSyntheticSessionCache()
 
-	id, ok := GetOrSynthesizeSessionID("prefix_user", "prefix_model")
+	id, ok := GetOrSynthesizeSessionID("prefix_user", "prefix_model", "test-agent")
 	if !ok {
 		t.Fatal("synthesize should succeed")
 	}
@@ -1188,7 +1188,7 @@ func TestGetOrSynthesizeSessionID_Concurrent(t *testing.T) {
 	for i := 0; i < goroutines; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			id, ok := GetOrSynthesizeSessionID("concurrent_user", "model-x")
+			id, ok := GetOrSynthesizeSessionID("concurrent_user", "model-x", "test-agent")
 			if !ok {
 				t.Errorf("goroutine %d: call failed", idx)
 				return

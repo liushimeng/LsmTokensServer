@@ -5,7 +5,6 @@ import (
 	"github.com/lishimeng/LsmTokensServer/logger"
 	modelsdb "github.com/lishimeng/LsmTokensServer/models"
 	"github.com/lishimeng/LsmTokensServer/protocol"
-	"github.com/lishimeng/LsmTokensServer/recognizer"
 	"io"
 	"net/http"
 	"os"
@@ -303,9 +302,17 @@ func handleAIProxyRequest(w http.ResponseWriter, r *http.Request, protocolType i
 		return
 	}
 
+	// 7.5 统一解析本次请求的 Session ID（v2.0.80 阶段DE）
+	//   - AgentToolSessionID：Agent 工具原生识别值（未识别为空串，落 agent_tool_session_id 列）
+	//   - EffectiveSessionID：生效值（原生识别 → 服务端合成 → unknown 占位，落 session_id 列）
+	//   解析结果同时供「经济型路由粘性」与「事务落库」使用：每个请求只解析一次，
+	//   否则合成 Session 的「连续请求数」会被重复计数，导致轮换阈值失真。
+	sessionResolution := resolveRequestSession(bodyBytes, protocolType, r.Header, user.UserName, reqModelName)
+
 	// 8. 使用算法选择器进行转发（支持透明重试）
 	forwardResult, err := forwardWithRetry(
 		r, cachedRoute, protocolType, bodyBytes, reqModelName, relativePath,
+		sessionResolution.EffectiveSessionID,
 	)
 	if err != nil {
 		// 所有重试都失败了
@@ -384,31 +391,14 @@ func handleAIProxyRequest(w http.ResponseWriter, r *http.Request, protocolType i
 		tokensInputSize, tokensOutputSize, tokensAllSize = estimateTokensFromSize(uint64(len(forwardResult.ProxyRequestBody)), uint64(respContentLength))
 	}
 
-	// 11.5 识别 session_id（所有请求，不仅经济算法）
-	// v2.0.76 阶段BD：区分「Agent 工具原生识别」与「生效值」两个维度：
+	// 11.5 落库 session_id（所有请求，不仅经济算法）
+	// v2.0.80 阶段DE：直接复用步骤 7.5 的统一解析结果（不再二次识别/合成），
+	//   保证「路由粘性用的 session」与「落库的 session」完全一致，
+	//   且合成 Session 的连续请求计数每请求只 +1 一次。
 	//   - agentToolSessionID：原生识别结果（未识别为空字符串，落库 agent_tool_session_id 列）
 	//   - sessionID：生效值（识别 + 合成兜底 self_generate_* + unknown 占位，落库 session_id 列）
-	recResult := recognizer.RecognizeSessionIDWithSource(bodyBytes, protocolType, r.Header)
-	agentToolSessionID := recResult.AgentToolSessionID
-	sessionID := recResult.EffectiveSessionID
-	if sessionID == "" {
-		// v2.0.20: 日志路径复用合成 session（与 forwardWithRetry 共享缓存）
-		ua := r.Header.Get("User-Agent")
-		if ua == "" {
-			ua = r.Header.Get("X-Client-Name")
-		}
-		agentName := recognizer.RecognizeAgentTool(ua).AgentToolName
-		if modelsdb.IsSyntheticSessionEligibleAgent(agentName) {
-			if user, ok := modelsdb.GetCachedUserByID(cachedRoute.UserID); ok {
-				if synthID, synthOK := modelsdb.GetOrSynthesizeSessionID(user.UserName, reqModelName); synthOK {
-					sessionID = synthID
-				}
-			}
-		}
-		if sessionID == "" {
-			sessionID = "unknown_session_id"
-		}
-	}
+	agentToolSessionID := sessionResolution.AgentToolSessionID
+	sessionID := sessionResolution.EffectiveSessionID
 
 	// 12. 记录日志
 	go logAIProxyTransaction(

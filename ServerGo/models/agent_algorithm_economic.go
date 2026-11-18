@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"github.com/lishimeng/LsmTokensServer/config"
 	"github.com/lishimeng/LsmTokensServer/logger"
+	"github.com/lishimeng/LsmTokensServer/protocol"
 	"github.com/lishimeng/LsmTokensServer/recognizer"
 	"hash/fnv"
 	mathrand "math/rand"
@@ -1066,14 +1067,24 @@ var EconomicSyntheticSessionEligibleAgents = map[string]bool{
 	"workbuddy": true,
 }
 
-// syntheticSessionEntry 缓存条目：session_id + 最后使用时间。
+// syntheticSessionEntry 缓存条目：session_id + 三个生命周期锚点。
+//
+// v2.0.80 阶段DE：由「仅空闲超时」扩展为「空闲超时 + 绝对存活时长 + 连续请求数」三重轮换：
+//   - CreatedAt：合成 Session 的创建时刻（绝对存活时长锚点）
+//   - LastUsed：最后使用时刻（空闲超时锚点）
+//   - RequestCount：已由该 Session 承载的连续请求数（请求数轮换锚点）
 type syntheticSessionEntry struct {
-	SessionID string
-	LastUsed  time.Time
+	SessionID    string
+	CreatedAt    time.Time
+	LastUsed     time.Time
+	RequestCount int
 }
 
-// syntheticSessionCache 全局缓存，key = "userName|modelName"。
+// syntheticSessionCache 全局缓存，key = "userName|modelName|agentName"。
 // 内存级，服务重启后重新生成（与 economicRouteState 行为一致）。
+//
+// v2.0.80 阶段DE：缓存键增加 Agent 维度 —— 同用户同模型下的不同 Agent 工具
+// 各自持有独立合成 Session，互不争抢同一个源站，可各自独立轮换均衡。
 var (
 	syntheticSessionCache   = make(map[string]*syntheticSessionEntry)
 	syntheticSessionCacheMu sync.RWMutex
@@ -1105,52 +1116,104 @@ func IsSyntheticSessionEligibleAgent(agentName string) bool {
 	return false
 }
 
-// GetOrSynthesizeSessionID 从缓存获取或生成合成 session_id。
+// ShouldSynthesizeSession 判断本次请求是否需要服务端合成 session（v2.0.80 阶段DE）。
+//
+// 规则：
+//   - OpenAI 协议：一律合成。
+//     OpenAI 协议下 Agent 种类繁多（IDE 客户端 / 各家 SDK / 网页聊天组件），
+//     白名单无法穷举；需求明确要求「OpenAI 协议下识别不出来的 Agent 给生成一个 Session ID」，
+//     以便所有此类流量都能进入 Session 粘性路由（SelectForSession）参与负载均衡。
+//   - Anthropic 协议：仅合成名单内的 Agent（保持既有行为，控制影响面）。
+func ShouldSynthesizeSession(protocolType int, agentName string) bool {
+	if protocolType == protocol.AgentProtocolType_OpenAI {
+		return true
+	}
+	return IsSyntheticSessionEligibleAgent(agentName)
+}
+
+// GetSyntheticSessionMaxLifetime 返回合成 session 的绝对最长存活时长（v2.0.80 阶段DE：配置化）。
+// 优先读配置 agentSyntheticSessionMaxMinutes（validateAndFixConfig 已保证 1~1440 合法范围）；
+// 配置缺失（config.G 为 nil，如单测场景）或非法时回退默认 20 分钟。
+func GetSyntheticSessionMaxLifetime() time.Duration {
+	if config.G != nil && config.G.AgentSyntheticSessionMaxMinutes > 0 {
+		return time.Duration(config.G.AgentSyntheticSessionMaxMinutes) * time.Minute
+	}
+	return config.DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_MINUTES * time.Minute
+}
+
+// GetSyntheticSessionMaxRequests 返回合成 session 可承载的连续请求数上限（v2.0.80 阶段DE：配置化）。
+// 优先读配置 agentSyntheticSessionMaxRequests（validateAndFixConfig 已保证 1~100000 合法范围）；
+// 配置缺失（config.G 为 nil，如单测场景）或非法时回退默认 120 次。
+func GetSyntheticSessionMaxRequests() int {
+	if config.G != nil && config.G.AgentSyntheticSessionMaxRequests > 0 {
+		return config.G.AgentSyntheticSessionMaxRequests
+	}
+	return config.DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_REQUESTS
+}
+
+// syntheticSessionExpired 判断合成 session 条目是否需要轮换（v2.0.80 阶段DE）。
+//
+// 轮换条件（任一命中）：
+//  1. 绝对存活超时：now - CreatedAt >= GetSyntheticSessionMaxLifetime()（默认 20 分钟）
+//  2. 连续请求数超限：RequestCount >= GetSyntheticSessionMaxRequests()（默认 120 次）
+//  3. 空闲超时：now - LastUsed >= GetSyntheticSessionTTL()（默认 15 分钟，v2.0.76 阶段BD）
+//
+// 轮换后新 Session ID 会在 SelectForSession 中被当作全新会话重新哈希分配 + 消费 livePool，
+// 从而落到与上一轮不同的源站 —— 即「会话级粘性 + 窗口级均衡」。
+func syntheticSessionExpired(entry *syntheticSessionEntry, now time.Time) bool {
+	if entry == nil {
+		return true
+	}
+	if now.Sub(entry.CreatedAt) >= GetSyntheticSessionMaxLifetime() {
+		return true
+	}
+	if entry.RequestCount >= GetSyntheticSessionMaxRequests() {
+		return true
+	}
+	if now.Sub(entry.LastUsed) >= GetSyntheticSessionTTL() {
+		return true
+	}
+	return false
+}
+
+// GetOrSynthesizeSessionID 从缓存获取或生成合成 session_id（v2.0.80 阶段DE 重构）。
 //
 // 参数：
 //   - userName：用户名称（来自 GetCachedUserByID）
 //   - modelName：请求模型名称（来自 parseModelFromBody）
+//   - agentName：Agent 工具名称（来自 recognizer.RecognizeAgentTool），用于缓存键隔离
 //
 // 返回：
 //   - (sessionID, true)：成功获取或生成
 //   - ("", false)：userName 或 modelName 为空
 //
 // 行为：
-//  1. cacheKey = "userName|modelName"
-//  2. RLock 查缓存 → 命中且未过期（GetSyntheticSessionTTL）→ 更新 LastUsed，返回缓存的 session_id
-//  3. Lock 写缓存 → 二次检查（防并发生成）
-//  4. 生成 self_generate_ + 24 位 hex 随机字符串（crypto/rand → 12 字节 → hex.EncodeToString）
-//     （v2.0.76 阶段BD：加前缀标识合成 session，总长 38 字符）
-//  5. 存入缓存，返回
-func GetOrSynthesizeSessionID(userName, modelName string) (string, bool) {
+//  1. cacheKey = "userName|modelName|agentName"
+//  2. 查缓存 → 命中且未过期（空闲/存活/请求数三条轮换条件，见 syntheticSessionExpired）
+//     → RequestCount++、刷新 LastUsed，返回缓存的 session_id
+//  3. 未命中或已过期 → 生成 self_generate_ + 24 位 hex 随机字符串
+//     （crypto/rand → 12 字节 → hex.EncodeToString，v2.0.76 阶段BD 前缀标识，总长 38 字符）
+//     → 新建条目（CreatedAt=now, LastUsed=now, RequestCount=1）存入缓存
+func GetOrSynthesizeSessionID(userName, modelName, agentName string) (string, bool) {
 	if userName == "" || modelName == "" {
 		return "", false
 	}
 
-	cacheKey := userName + "|" + modelName
+	cacheKey := userName + "|" + modelName + "|" + agentName
 	now := time.Now()
-	ttl := GetSyntheticSessionTTL()
 
-	// 快速路径：读锁查缓存
-	syntheticSessionCacheMu.RLock()
-	entry, exists := syntheticSessionCache[cacheKey]
-	if exists && now.Sub(entry.LastUsed) < ttl {
-		sessionID := entry.SessionID
-		entry.LastUsed = now
-		syntheticSessionCacheMu.RUnlock()
-		return sessionID, true
-	}
-	syntheticSessionCacheMu.RUnlock()
-
-	// 慢路径：写锁生成
+	// 全流程使用写锁：
+	// 命中路径需要更新 LastUsed 与 RequestCount（条目为共享指针，读锁下写入会造成数据竞争，
+	// v2.0.80 阶段DE 一并修正）。锁粒度为单条缓存条目，QPS 级别无争用压力。
 	syntheticSessionCacheMu.Lock()
 	defer syntheticSessionCacheMu.Unlock()
 
-	// 二次检查：并发场景下可能已被其他 goroutine 生成
-	entry, exists = syntheticSessionCache[cacheKey]
-	if exists && now.Sub(entry.LastUsed) < ttl {
+	// 命中且未过期 → 计数 +1 并复用
+	entry, exists := syntheticSessionCache[cacheKey]
+	if exists && !syntheticSessionExpired(entry, now) {
 		sessionID := entry.SessionID
 		entry.LastUsed = now
+		entry.RequestCount++
 		return sessionID, true
 	}
 
@@ -1163,8 +1226,10 @@ func GetOrSynthesizeSessionID(userName, modelName string) (string, bool) {
 	sessionID := SyntheticSessionIDPrefix + hex.EncodeToString(b) // self_generate_ + 24 字符
 
 	syntheticSessionCache[cacheKey] = &syntheticSessionEntry{
-		SessionID: sessionID,
-		LastUsed:  now,
+		SessionID:    sessionID,
+		CreatedAt:    now,
+		LastUsed:     now,
+		RequestCount: 1,
 	}
 	return sessionID, true
 }

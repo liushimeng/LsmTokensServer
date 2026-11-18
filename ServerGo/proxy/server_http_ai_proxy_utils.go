@@ -279,6 +279,10 @@ func estimateTokensFromSize(reqSize, respSize uint64) (input, output, total uint
 // forwardWithRetry 带透明重试的代理转发
 // 根据路由的算法策略选择源站，遇到可切换错误时自动重试下一个源站
 // 返回：最终响应、使用的目标源站、目标URL、转发请求体、错误
+//
+// sessionID：本次请求的生效 Session ID（由调用方统一解析：原生识别 → 服务端合成 → 占位）。
+// v2.0.80 阶段DE：本函数不再自行识别/合成，避免同一请求重复处理导致合成 Session
+// 的连续请求计数翻倍（轮换阈值失真）。
 func forwardWithRetry(
 	r *http.Request,
 	cachedRoute *modelsdb.CachedAIRoute,
@@ -286,44 +290,32 @@ func forwardWithRetry(
 	bodyBytes []byte,
 	reqModelName string,
 	relativePath string,
+	sessionID string,
 ) (*proxyForwardResult, error) {
 	selector := modelsdb.GetAlgorithmSelector(cachedRoute.AlgorithmStrategyType)
 	stableSelector, isStable := selector.(*modelsdb.StableAlgorithmSelector)
 	economicSelector, isEconomic := selector.(*modelsdb.EconomicAlgorithmSelector)
 
-	// 经济型算法：通过 Session 识别层按协议类型解析 session_id
+	// 经济型算法：使用调用方传入的生效 session_id 走 session 粘性路径
 	var economicSessionID string
 	// economicKBRequest: true 表示走「知识问答」分支（v2.0.17），从 DstEndPointIDs 随机挑源站
 	var economicKBRequest bool
 	if isEconomic {
-		// v2.0.76 阶段BD：改用 RecognizeSessionIDWithSource 取生效值（语义与原
-		// RecognizeSessionID 等价：识别命中即生效值），路由粘性行为不变。
-		economicSessionID = recognizer.RecognizeSessionIDWithSource(bodyBytes, protocolType, r.Header).EffectiveSessionID
+		economicSessionID = sessionID
+		// v2.0.80 阶段DE：OpenAI 协议下识别失败的请求已由 resolveRequestSession 合成 session，
+		// 因此「无 session」仅剩两类：Anthropic 协议非白名单 Agent、合成失败（用户/模型名为空）。
 		if economicSessionID == "" {
-			// v2.0.20: opencode / OpenAI/Python 合成 session —— 按 userName+modelName
-			// 维度缓存合成 session_id，让连续请求走 SelectForSession 的 session 粘性路径。
+			logger.Printf("[ECONOMIC] Route %d: no session_id in body (protocol=%d), fallback to round-robin logic", cachedRoute.ID, protocolType)
+			// v2.0.17：识别本次请求是否属于「知识问答」（无 session / 无 tool / 非高阶 Agent）
 			ua := r.Header.Get("User-Agent")
 			if ua == "" {
 				ua = r.Header.Get("X-Client-Name")
 			}
 			agentName := recognizer.RecognizeAgentTool(ua).AgentToolName
-			if modelsdb.IsSyntheticSessionEligibleAgent(agentName) {
-				if user, ok := modelsdb.GetCachedUserByID(cachedRoute.UserID); ok {
-					if synthID, synthOK := modelsdb.GetOrSynthesizeSessionID(user.UserName, reqModelName); synthOK {
-						economicSessionID = synthID
-						logger.Printf("[ECONOMIC] Route %d: synthesized session_id=%s for agent=%q, user=%s, model=%s",
-							cachedRoute.ID, synthID, agentName, user.UserName, reqModelName)
-					}
-				}
-			}
-			if economicSessionID == "" {
-				logger.Printf("[ECONOMIC] Route %d: no session_id in body (protocol=%d), fallback to round-robin logic", cachedRoute.ID, protocolType)
-				// v2.0.17：识别本次请求是否属于「知识问答」（无 session / 无 tool / 非高阶 Agent）
-				toolNames := modelsdb.ExtractRequestToolNamesForAlgorithm(bodyBytes)
-				if modelsdb.IsKnowledgeBaseRequest(economicSessionID, toolNames, agentName) {
-					economicKBRequest = true
-					logger.Printf("[ECONOMIC] Route %d: KB request detected (ua=%q, agent=%q), will pick random endpoint from DstEndPointIDs", cachedRoute.ID, ua, agentName)
-				}
+			toolNames := modelsdb.ExtractRequestToolNamesForAlgorithm(bodyBytes)
+			if modelsdb.IsKnowledgeBaseRequest(economicSessionID, toolNames, agentName) {
+				economicKBRequest = true
+				logger.Printf("[ECONOMIC] Route %d: KB request detected (ua=%q, agent=%q), will pick random endpoint from DstEndPointIDs", cachedRoute.ID, ua, agentName)
 			}
 		}
 	}

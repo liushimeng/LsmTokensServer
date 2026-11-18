@@ -72,6 +72,14 @@ const (
 	// v2.0.76 阶段BD: Agent 合成 Session ID 空闲超时默认 15 分钟
 	// （与历史硬编码 EconomicSyntheticSessionTTL = 15 * time.Minute 保持一致，不配置则零行为变化）
 	DEFAULT_AGENT_SESSION_IDLE_TIMEOUT_MINUTES = 15
+	// v2.0.80 阶段DE: Agent 合成 Session ID 轮换策略默认值
+	//   - MaxMinutes：合成 Session 绝对最长存活分钟数（默认 20 分钟 → 到期重新生成，达到负载均衡效果）
+	//   - MaxRequests：合成 Session 最多承载的连续请求数（默认 120 次 → 超限重新生成）
+	DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_MINUTES  = 20
+	DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_REQUESTS = 120
+	// 合成 Session 轮换参数的合法取值范围（超出范围由 validateAndFixConfig 回退默认值）
+	MAX_AGENT_SYNTHETIC_SESSION_MAX_MINUTES  = 1440   // 上限 24 小时
+	MAX_AGENT_SYNTHETIC_SESSION_MAX_REQUESTS = 100000 // 上限 10 万次
 
 	// v2.0.55: /ChatAnalysisTotalWS WebSocket 协议常量
 	// 心跳与超时：服务端 30s ping，客户端 60s pong 容忍；写操作 10s 截止
@@ -183,6 +191,14 @@ type LsmTokensServerConfig struct {
 	// 同一 userName+modelName 维度超过该时长无请求时，合成 Session 自动过期，
 	// 下次请求生成新的 self_generate_* Session（对话级轮换）。默认 15，上限 1440（24 小时）。
 	AgentSessionIdleTimeoutMinutes int `json:"agentSessionIdleTimeoutMinutes"`
+	// v2.0.80 阶段DE: Agent 合成 Session ID 绝对最长存活时长（分钟）。
+	// 自合成 Session 创建起算，超过该时长即在下次请求时重新生成新的 self_generate_* Session，
+	// 使会话在时间维度上轮换，避免长期粘在同一源站（负载均衡）。默认 20，上限 1440。
+	AgentSyntheticSessionMaxMinutes int `json:"agentSyntheticSessionMaxMinutes"`
+	// v2.0.80 阶段DE: Agent 合成 Session ID 最多承载的连续请求数。
+	// 同一合成 Session 累计服务请求数达到该值后，下一次请求重新生成新的 self_generate_* Session，
+	// 使高流量会话在请求维度上轮换（负载均衡）。默认 120，上限 100000。
+	AgentSyntheticSessionMaxRequests int `json:"agentSyntheticSessionMaxRequests"`
 	// v2.0.56: 安全配置（见 SecurityConfig）
 	Security SecurityConfig `json:"security"`
 }
@@ -284,6 +300,10 @@ type rawLsmTokensServerConfig struct {
 	TransactionRetentionDays int `json:"transactionRetentionDays,omitempty"`
 	// v2.0.76 阶段BD: Agent 合成 Session 空闲超时（分钟）；旧配置缺失时由 validateAndFixConfig 修复为默认 15
 	AgentSessionIdleTimeoutMinutes int `json:"agentSessionIdleTimeoutMinutes,omitempty"`
+	// v2.0.80 阶段DE: 合成 Session 绝对最长存活时长（分钟）；旧配置缺失时修复为默认 20
+	AgentSyntheticSessionMaxMinutes int `json:"agentSyntheticSessionMaxMinutes,omitempty"`
+	// v2.0.80 阶段DE: 合成 Session 最多承载的连续请求数；旧配置缺失时修复为默认 120
+	AgentSyntheticSessionMaxRequests int `json:"agentSyntheticSessionMaxRequests,omitempty"`
 }
 
 // GetDefaultConfig 返回默认配置（导出版，供测试/初始化全局配置使用）
@@ -383,6 +403,9 @@ func getDefaultConfig() *LsmTokensServerConfig {
 		TransactionRetentionDays: DEFAULT_TRANSACTION_RETENTION_DAYS,
 		// v2.0.76 阶段BD: Agent 合成 Session 空闲超时默认 15 分钟（与历史硬编码 EconomicSyntheticSessionTTL 一致）
 		AgentSessionIdleTimeoutMinutes: DEFAULT_AGENT_SESSION_IDLE_TIMEOUT_MINUTES,
+		// v2.0.80 阶段DE: 合成 Session 轮换默认值（最长存活 20 分钟 / 最多 120 次连续请求）
+		AgentSyntheticSessionMaxMinutes:  DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_MINUTES,
+		AgentSyntheticSessionMaxRequests: DEFAULT_AGENT_SYNTHETIC_SESSION_MAX_REQUESTS,
 	}
 }
 
@@ -759,6 +782,22 @@ func validateAndFixConfig(cfg *LsmTokensServerConfig) bool {
 		fixed = true
 	}
 
+	// v2.0.80 阶段DE: 合成 Session 绝对最长存活时长校验（1-1440 分钟合法；越界回退默认 20）
+	if cfg.AgentSyntheticSessionMaxMinutes <= 0 || cfg.AgentSyntheticSessionMaxMinutes > MAX_AGENT_SYNTHETIC_SESSION_MAX_MINUTES {
+		fmt.Printf("[CONFIG] AgentSyntheticSessionMaxMinutes %d invalid, using default %d\n",
+			cfg.AgentSyntheticSessionMaxMinutes, defaults.AgentSyntheticSessionMaxMinutes)
+		cfg.AgentSyntheticSessionMaxMinutes = defaults.AgentSyntheticSessionMaxMinutes
+		fixed = true
+	}
+
+	// v2.0.80 阶段DE: 合成 Session 连续请求数上限校验（1-100000 合法；越界回退默认 120）
+	if cfg.AgentSyntheticSessionMaxRequests <= 0 || cfg.AgentSyntheticSessionMaxRequests > MAX_AGENT_SYNTHETIC_SESSION_MAX_REQUESTS {
+		fmt.Printf("[CONFIG] AgentSyntheticSessionMaxRequests %d invalid, using default %d\n",
+			cfg.AgentSyntheticSessionMaxRequests, defaults.AgentSyntheticSessionMaxRequests)
+		cfg.AgentSyntheticSessionMaxRequests = defaults.AgentSyntheticSessionMaxRequests
+		fixed = true
+	}
+
 	return fixed
 }
 
@@ -880,6 +919,13 @@ func LoadConfig(path string) (*LsmTokensServerConfig, error) {
 		//      其他（0/负值/旧配置缺失）→ 由 validateAndFixConfig 修复为默认 15。
 		if raw.AgentSessionIdleTimeoutMinutes > 0 {
 			cfg.AgentSessionIdleTimeoutMinutes = raw.AgentSessionIdleTimeoutMinutes
+		}
+		// v2.0.80 阶段DE: 合成 Session 轮换参数从 raw 读取（语义同上：>0 才采用，否则保持默认）
+		if raw.AgentSyntheticSessionMaxMinutes > 0 {
+			cfg.AgentSyntheticSessionMaxMinutes = raw.AgentSyntheticSessionMaxMinutes
+		}
+		if raw.AgentSyntheticSessionMaxRequests > 0 {
+			cfg.AgentSyntheticSessionMaxRequests = raw.AgentSyntheticSessionMaxRequests
 		}
 	} else {
 		fmt.Printf("[CONFIG] Failed to parse JSON config: %v, using defaults\n", err)
