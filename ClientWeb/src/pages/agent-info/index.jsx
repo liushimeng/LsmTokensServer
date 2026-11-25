@@ -9,6 +9,7 @@ import { useUserModelOptions, useMyModelNames } from '../../shared/userModelOpti
 import DataTable from '../../components/DataTable'
 import HourlyTrendPanel from '../../components/HourlyTrendPanel'
 import useStatsPageFilters from '../../shared/useStatsPageFilters'
+import { spanRangeText } from '../../shared/timeSpan'
 import PageHeader from '../../components/PageHeader'
 import AgentInfoToolbar from './AgentInfoToolbar'
 import { useI18n } from '../../i18n'
@@ -106,7 +107,7 @@ export default function AgentInfo(props) {
       <PageHeader icon="🧠" title={t('agentInfo.title2')}
         breadcrumb={[t('nav.modelProxy'), t('nav.agentInfo')]}
         info={[
-          <span key="range">{t('agentInfo.daysRange', { days }) || `近 ${days} 天`}</span>,
+          <span key="range">{spanRangeText(t, days, 'agentInfo.daysRange')}</span>,
           <span key="scope">{(isAdmin ? t('agentInfo.adminView') : t('agentInfo.userView')) || ''}</span>,
         ]}
         actions={<button className="btn btn-primary" disabled={loading} onClick={() => loadStats(days)}>{t('common.refresh')}</button>}

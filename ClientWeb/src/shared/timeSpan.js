@@ -108,6 +108,22 @@ export function spanLabel(span, maxSpanHours) {
   return { key: 'timeRange.lastNHours', vars: { n: h } }
 }
 
+// spanRangeText 页面头部「时间范围」文案（PageHeader info 行）。
+//
+// 背景：档位里的小时档 span 为负值（如 -12 = 最近 12 小时）。页面头部原先直接把 span
+// 代入「近 {days} 天」，小时档会显示成「近 -12 天」。保留期缩短后档位中约一半是小时档，
+// 该问题暴露面明显扩大，故统一在此换算：负值 → 「最近 N 小时」；其余保持页面原有
+// 「近 {days} 天」文案（fallbackKey 为页面专属的 *.daysRange，未变动）。
+//
+// @param {Function} t         i18n 翻译函数 useI18n().t
+// @param {number|null} span   统一 span 编码（档位未就绪时为 null，保持原行为）
+// @param {string} fallbackKey 页面专属的「近 {days} 天」文案键
+export function spanRangeText(t, span, fallbackKey) {
+  const n = parseInt(span, 10)
+  if (Number.isFinite(n) && n < 0) return t('timeRange.lastNHours', { n: -n })
+  return t(fallbackKey, { days: span })
+}
+
 // ---- /TimeSpanConfigInterface 配置拉取（模块级缓存 60s，双端同源） ----
 
 let cachedConfig = null

@@ -770,6 +770,41 @@ func writeChatAnalysisRangeSSEError(w http.ResponseWriter, flusher http.Flusher,
 	})
 }
 
+// normalizeChatStatsSpan 归一化 HTTP 路径（full_http / model_distribution_full）的
+// 统一 span 编码（正=最近 N 天；负=最近 |N| 小时；0=无限制/缺省）。
+//
+// 旧实现是 `if days <= 0 { days = 7 }`，会把**小时档位（负值）整体误判成 7 天**：
+// 用户选「最近 12 小时」却拿到 7 天数据（WebSocket 主路径已按 span 语义处理，仅这两处
+// HTTP 入口遗留）。保留期从 15 天缩短到 8 天后，动态档位 10 档中有 5 档是小时档
+// （1h/3h/4h/8h/12h），该缺陷的暴露面显著扩大，故一并修正。
+//
+// 语义：0 回落 7 天（保持历史缺省行为）；其余经 ClampStatsSpan 裁剪到合法范围
+// （天 ≤365、小时 ≤720），负值原样保留交由 models 层按小时窗口过滤。
+func normalizeChatStatsSpan(days int) int {
+	span := modelsdb.ClampStatsSpan(days)
+	if span == 0 {
+		return 7
+	}
+	return span
+}
+
+// chatStatsDisplayDays 把统一 span 编码换算成「展示用天数」，与 WebSocket 聚合器
+// （chatStatsAggregator.displayDays）同规则：span>0 取天数；span<0（小时窗口）
+// 向上取整（至少 1）；0 保持 0。HTTP fallback 响应的 window_days 与 WS chunk 对齐。
+func chatStatsDisplayDays(days int) int {
+	if days > 0 {
+		return days
+	}
+	if days < 0 {
+		d := (modelsdb.SpanHours(days) + 23) / 24
+		if d < 1 {
+			d = 1
+		}
+		return d
+	}
+	return 0
+}
+
 // lsmHandleFullHTTP 管理员端全量统计 HTTP fallback（v2.0.64）。
 //
 // 当管理员 Web 服务被应用网关代理（网关不支持 WebSocket Upgrade）时，前端自动
@@ -778,9 +813,7 @@ func writeChatAnalysisRangeSSEError(w http.ResponseWriter, flusher http.Flusher,
 // model_distribution/trend_chart/protocol_stats/agent_stats），前端
 // __lsmRenderStageHTML 可直接渲染。
 func lsmHandleFullHTTP(w http.ResponseWriter, userName, modelName string, days int) {
-	if days <= 0 {
-		days = 7
-	}
+	days = normalizeChatStatsSpan(days)
 	if userName == "" || modelName == "" {
 		json.NewEncoder(w).Encode(ChatAnalysisTotalFullHTTPResponse{
 			Success: false,
@@ -871,13 +904,14 @@ func lsmHandleFullHTTP(w http.ResponseWriter, userName, modelName string, days i
 	}()
 	wg.Wait()
 
-	// 由 tokensStats 跨桶聚合出 tokens_summary
+	// 由 tokensStats 跨桶聚合出 tokens_summary（window_days 与 WS chunk 同口径：小时窗口向上取整天数）
+	windowDays := chatStatsDisplayDays(days)
 	tokensSummary := map[string]interface{}{
 		"total_count":     0,
 		"total_input":     uint64(0),
 		"total_output":    uint64(0),
 		"total_tokens":    uint64(0),
-		"window_days":     days,
+		"window_days":     windowDays,
 		"generated_at_ms": time.Now().UnixMilli(),
 	}
 	var tc int64
@@ -899,7 +933,7 @@ func lsmHandleFullHTTP(w http.ResponseWriter, userName, modelName string, days i
 		"total_tokens":    totalTokens,
 		"active_models":   len(modelDist),
 		"active_days":     activeDays,
-		"window_days":     days,
+		"window_days":     windowDays,
 		"model_name":      "",
 		"warnings":        []string{},
 		"generated_at_ms": time.Now().UnixMilli(),
@@ -940,9 +974,9 @@ type ChatAnalysisTotalModelDistFullResponse struct {
 // v2.0.68 校正：必须带 (user_name, model_name)，按 dst_model_name GROUP BY。
 // 否则 stage 4 变全站 GROUP BY，切换本平台模型时数据不变（用户反馈的核心痛点）。
 func lsmHandleModelDistributionFull(w http.ResponseWriter, userName, modelName string, days int) {
-	if days <= 0 {
-		days = 7
-	}
+	// 小时档位（负值 span）必须原样透传：旧实现 `days <= 0 → 7` 会让「最近 N 小时」
+	// 下的「加载全部」按钮返回 7 天数据，与上方 stage 4 表格（WS 路径）口径不一致。
+	days = normalizeChatStatsSpan(days)
 	if userName == "" || modelName == "" {
 		json.NewEncoder(w).Encode(ChatAnalysisTotalModelDistFullResponse{
 			Success: false,

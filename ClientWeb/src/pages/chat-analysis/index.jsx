@@ -11,6 +11,7 @@ import { isAdminRole } from '../../shared/auth'
 import { useUserModelOptions, useMyModelNames } from '../../shared/userModelOptions'
 import DataTable from '../../components/DataTable'
 import { fmtTime, fmtNum, fmtMs } from '../../shared/format'
+import { spanRangeText } from '../../shared/timeSpan'
 import { useI18n } from '../../i18n'
 import PageHeader from '../../components/PageHeader'
 import { protocolBadgeClass, protocolBadgeText, protocolBadgeTitle } from './constants'
@@ -181,7 +182,7 @@ export default function ChatAnalysis({ route }) {
         breadcrumb={[t('nav.analysis'), t('nav.chatAnalysis')]}
         info={[
           <span key="total">{t('chatAnalysis.totalCount', { count: data?.total_count ?? 0 }) || `共 ${data?.total_count ?? 0} 条`}</span>,
-          <span key="range">{t('chatAnalysis.daysRange', { days }) || `近 ${days} 天`}</span>,
+          <span key="range">{spanRangeText(t, days, 'chatAnalysis.daysRange')}</span>,
         ]}
         actions={<button className="btn" onClick={() => doQuery()}>{t('common.refresh')}</button>}
       />

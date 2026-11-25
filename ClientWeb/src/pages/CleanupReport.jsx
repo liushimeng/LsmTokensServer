@@ -177,7 +177,8 @@ export default function CleanupReport() {
         breadcrumb={[t('nav.spider'), t('nav.cleanupReport')]}
         info={[
           <span key="total">{t('cleanup.totalCount', { count: total }) || `共 ${total} 条`}</span>,
-          <span key="range">{t('cleanup.timeRange')}：{days ?? 30}{t('cleanup.days')}</span>,
+          // 小时档位 span 为负值：直接拼「{days}天」会显示成「-12天」，改用小时文案
+          <span key="range">{t('cleanup.timeRange')}：{days < 0 ? t('timeRange.lastNHours', { n: -days }) : ((days ?? 30) + t('cleanup.days'))}</span>,
         ]}
         actions={<button className="btn btn-primary" disabled={loading} onClick={() => { setPage(1); loadData(1, days); loadState(); loadTables() }}>
           {loading ? t('cleanup.refreshing') : t('common.refresh')}

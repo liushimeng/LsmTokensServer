@@ -10,6 +10,7 @@ import {
   nearestSpan,
   normalizeConfig,
   spanLabel,
+  spanRangeText,
   spanToHours,
   hoursToSpan,
 } from './timeSpan.js'
@@ -41,7 +42,8 @@ eq(hoursToSpan(24), 1, 'hoursToSpan(24)=1')
 eq(hoursToSpan(1104), 46, 'hoursToSpan(1104)=46')
 
 // ---------- 档位生成：结构不变量 ----------
-for (const maxH of [48, 168, 744, 1104, 2184, 8760]) {
+// 216 = 9 天 × 24：保留期 8 天时的档位上限（transactionRetentionDays + 1）
+for (const maxH of [48, 168, 216, 744, 1104, 2184, 8760]) {
   const levels = buildSpanLevels(maxH)
   eq(levels.length, 10, `maxH=${maxH} 恰好 10 档`)
   eq(levels[0].hours, 1, `maxH=${maxH} 首档 1 小时`)
@@ -52,6 +54,11 @@ for (const maxH of [48, 168, 744, 1104, 2184, 8760]) {
 }
 
 // ---------- 档位生成：典型保留期 ----------
+eq(
+  buildSpanLevels(9 * 24).map((l) => l.span),
+  [-1, -3, -4, -8, -12, 1, 2, 4, 5, 9],
+  'retention=8 → 1h,3h,4h,8h,12h,1d,2d,4d,5d,9d',
+)
 eq(
   buildSpanLevels(46 * 24).map((l) => l.span),
   [-1, -3, -6, -12, 1, 4, 7, 14, 30, 46],
@@ -79,6 +86,29 @@ eq(nearestSpan(levels45, -2), -1, '旧值 2 小时 → 就近 1h')
 eq(nearestSpan(levels45, '-6'), -6, '字符串旧值 -6 → -6 档')
 eq(nearestSpan(null, 3), 3, '档位未加载时透传')
 
+// ---------- 保留期 8 天：各页面默认档位就近吸附 ----------
+// 档位上限从 16 天收缩到 9 天后，页面硬编码的默认天数（3/7/30）与旧 localStorage
+// 记忆值都必须吸附到新档位内，绝不能落到上限之外。
+const levels8 = buildSpanLevels(9 * 24)
+eq(levels8[levels8.length - 1].hours, 216, 'retention=8 末档 216h（9 天）')
+eq(nearestSpan(levels8, 30), 9, 'CleanupReport 默认 30 天 → 最大档 9d')
+eq(nearestSpan(levels8, 7), 5, 'ChatAnalysisTotal 默认 7 天 → 就近 5d')
+eq(nearestSpan(levels8, 3), 2, '多数页面默认 3 天 → 就近 2d')
+eq(nearestSpan(levels8, 16), 9, '旧记忆值 16 天（retention=15 的上限档）→ 9d')
+eq(nearestSpan(levels8, 0), 9, '旧值 0(全部) → 最大档 9d')
+for (const raw of [30, 60, 90, 365]) {
+  const snap = nearestSpan(levels8, raw)
+  eq(snap <= 9 && levels8.some((l) => l.span === snap), true, `旧值 ${raw} 天吸附后落在档位内（${snap}）`)
+}
+
+// ---------- 页面头部时间范围文案 ----------
+// 小时档位 span 为负值，不得再显示成「近 -12 天」
+const fakeT = (key, vars) => key + JSON.stringify(vars === undefined ? {} : vars)
+eq(spanRangeText(fakeT, -12, 'page.daysRange'), 'timeRange.lastNHours{"n":12}', '头部文案 12 小时档 → 最近 N 小时')
+eq(spanRangeText(fakeT, -1, 'page.daysRange'), 'timeRange.lastNHours{"n":1}', '头部文案 1 小时档 → 最近 N 小时')
+eq(spanRangeText(fakeT, 9, 'page.daysRange'), 'page.daysRange{"days":9}', '头部文案 9 天档 → 保持页面原文案')
+eq(spanRangeText(fakeT, null, 'page.daysRange'), 'page.daysRange{"days":null}', '头部文案 档位未就绪 → 保持原行为')
+
 // ---------- 档位文案 ----------
 eq(spanLabel(-3), { key: 'timeRange.lastNHours', vars: { n: 3 } }, 'label 3 小时')
 eq(spanLabel(5), { key: 'timeRange.lastNDays', vars: { n: 5 } }, 'label 5 天')
@@ -91,6 +121,9 @@ eq(normalizeConfig({ transaction_retention_days: 45, max_span_days: 46, max_span
 eq(normalizeConfig(null).maxSpanDays, 365, 'normalize 空响应回落 365 天')
 eq(normalizeConfig({ transaction_retention_days: 0, max_span_days: 0 }).maxSpanDays, 365, 'normalize 禁用清理回落 365 天')
 eq(normalizeConfig({ max_span_days: 9999 }).maxSpanDays, 365, 'normalize 超大值封顶 365')
+eq(normalizeConfig({ transaction_retention_days: 8, max_span_days: 9, max_span_hours: 216 }), {
+  retentionDays: 8, maxSpanDays: 9, maxSpanHours: 216, minSpanHours: 1, levels: 10,
+}, 'normalize 保留期 8 天响应（/TimeSpanConfigInterface 实际下发值）')
 
 // eslint-disable-next-line no-console
 console.log(`\n${pass} passed, ${fail} failed`)

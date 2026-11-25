@@ -9,6 +9,7 @@ import TimeRangeSelector from '../components/TimeRangeSelector'
 import PageHeader from '../components/PageHeader'
 import { usePersistedSpan, useDebouncedMemorySave } from '../shared/useListMemory'
 import { loadListMemory, roleSuffix } from '../shared/listMemory'
+import { spanRangeText } from '../shared/timeSpan'
 import { fmtTime, fmtNum, fmtBytes, fmtMs, pickRouteQuery } from '../shared/format'
 
 // 会话分析页（/ChatAnalysisSessionInterface）
@@ -100,7 +101,7 @@ export default function ChatAnalysisSession({ route }) {
         breadcrumb={[t('nav.analysis'), t('nav.chatAnalysisSession')]}
         info={[
           <span key="total">{t('chatAnalysisSession.totalCount', { count: data?.total_count ?? 0 }) || `共 ${data?.total_count ?? 0} 条`}</span>,
-          <span key="range">{t('chatAnalysisSession.daysRange', { days }) || `近 ${days} 天`}</span>,
+          <span key="range">{spanRangeText(t, days, 'chatAnalysisSession.daysRange')}</span>,
         ]}
         actions={<button className="btn" onClick={() => doQuery()}>{t('common.refresh')}</button>}
       />
