@@ -49,7 +49,7 @@
   "openClawAPIKey": "<your-openclaw-api-key>",
   "openClawModel": "openclaw",
   "openClawSystemPrompt": "user",
-  "transactionRetentionDays": 15,
+  "transactionRetentionDays": 8,
   "agentSessionIdleTimeoutMinutes": 15,
   "agentSyntheticSessionMaxMinutes": 20,
   "agentSyntheticSessionMaxRequests": 120,

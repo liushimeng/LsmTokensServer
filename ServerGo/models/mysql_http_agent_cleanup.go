@@ -25,7 +25,7 @@ import (
 //   查询越来越慢、备份时间越来越长。
 //
 // 设计：
-//   1. 配置：server_conf.go TransactionRetentionDays（默认 60 天；0 = 禁用）
+//   1. 配置：server_conf.go TransactionRetentionDays（默认 8 天；0 = 禁用）
 //   2. 调度：每天 LSM_CLEANUP_HOUR 触发（默认凌晨 3 点），服务启动 30s 后
 //      先跑一次（让 MySQL/缓存就绪）
 //   3. 清理策略：

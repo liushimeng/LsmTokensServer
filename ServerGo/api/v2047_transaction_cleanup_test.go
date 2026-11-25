@@ -29,16 +29,17 @@ import (
 // 配置层测试
 // ----------------------------------------------------------------------------
 
-// TestDefaultConfig_TransactionRetentionDays 验证默认配置包含新字段且为 32
-// （v2.0.61 从 70 调整为 60；v2.0.62 从 60 调整为 45；v2.0.63 从 45 调整为 32）
+// TestDefaultConfig_TransactionRetentionDays 验证默认配置包含新字段且为 8
+// （v2.0.61 从 70 调整为 60；v2.0.62 从 60 调整为 45；v2.0.63 从 45 调整为 32；
+// 20261125 从 32 调整为 8）
 func TestDefaultConfig_TransactionRetentionDays(t *testing.T) {
 	cfg := config.DefaultConfig()
 	if cfg.TransactionRetentionDays != config.DEFAULT_TRANSACTION_RETENTION_DAYS {
 		t.Errorf("TransactionRetentionDays = %d, want %d",
 			cfg.TransactionRetentionDays, config.DEFAULT_TRANSACTION_RETENTION_DAYS)
 	}
-	if config.DEFAULT_TRANSACTION_RETENTION_DAYS != 32 {
-		t.Errorf("config.DEFAULT_TRANSACTION_RETENTION_DAYS = %d, want 32", config.DEFAULT_TRANSACTION_RETENTION_DAYS)
+	if config.DEFAULT_TRANSACTION_RETENTION_DAYS != 8 {
+		t.Errorf("config.DEFAULT_TRANSACTION_RETENTION_DAYS = %d, want 8", config.DEFAULT_TRANSACTION_RETENTION_DAYS)
 	}
 }
 

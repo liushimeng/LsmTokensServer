@@ -13,7 +13,7 @@
 // 守护：
 //  1. 统计出的行数必须等于真实过期行数（核心回归，修复前必然失败）
 //  2. cleanupOneSubTable 必须真的把过期行从表里删掉，且不误删未过期行
-//  3. 保留天数配置 32 天契约
+//  3. 保留天数配置 8 天契约
 //  4. 删除批次默认值契约
 //  5. 状态快照暴露保留天数
 package models
@@ -376,14 +376,14 @@ func TestIsCtxTimeout(t *testing.T) {
 // 3. 配置契约
 // ============================================================================
 
-// TestTransactionRetentionDays_Is32 守护保留天数为 32 天（v2.0.63 从 45 调整为 32）
-func TestTransactionRetentionDays_Is32(t *testing.T) {
-	if config.DEFAULT_TRANSACTION_RETENTION_DAYS != 32 {
-		t.Errorf("config.DEFAULT_TRANSACTION_RETENTION_DAYS=%d, want 32", config.DEFAULT_TRANSACTION_RETENTION_DAYS)
+// TestTransactionRetentionDays_Is8 守护保留天数为 8 天（20261125 从 32 调整为 8）
+func TestTransactionRetentionDays_Is8(t *testing.T) {
+	if config.DEFAULT_TRANSACTION_RETENTION_DAYS != 8 {
+		t.Errorf("config.DEFAULT_TRANSACTION_RETENTION_DAYS=%d, want 8", config.DEFAULT_TRANSACTION_RETENTION_DAYS)
 	}
 	c := config.DefaultConfig()
-	if c.TransactionRetentionDays != 32 {
-		t.Errorf("默认配置 TransactionRetentionDays=%d, want 32", c.TransactionRetentionDays)
+	if c.TransactionRetentionDays != 8 {
+		t.Errorf("默认配置 TransactionRetentionDays=%d, want 8", c.TransactionRetentionDays)
 	}
 }
 

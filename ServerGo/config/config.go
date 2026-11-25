@@ -47,13 +47,13 @@ const (
 	DEFAULT_SPIDER_RSS_FETCH_TIMEOUT = 15
 	DEFAULT_SPIDER_MAX_CONCURRENCY   = 8
 	DEFAULT_SPIDER_ACTION_WAIT_SEC   = 60
-	// v2.0.47: 过期数据保留天数（默认 32 天；后台 goroutine 每天 03:30 自动清理）
-	// 单行浏览记录 ≈ 4MB（4 个 longtext 字段），1 万条 ≈ 40GB；保留 32 天可覆盖
-	// 大多数业务场景的合规审计需求，又避免无限膨胀。
+	// v2.0.47: 过期数据保留天数（默认 8 天；后台 goroutine 每天 03:30 自动清理）
+	// 单行浏览记录 ≈ 4MB（4 个 longtext 字段），1 万条 ≈ 40GB；保留天数直接决定分表磁盘占用。
 	// v2.0.61: 保留天数从 70 天调整为 60 天。
 	// v2.0.62: 保留天数从 60 天调整为 45 天（磁盘压力：8 张分表合计已达 280GB+）。
 	// v2.0.63: 保留天数从 45 天调整为 32 天（磁盘压力仍在，进一步收缩窗口）。
-	DEFAULT_TRANSACTION_RETENTION_DAYS = 32
+	// 20261125: 保留天数从 32 天调整为 8 天（分表单行体积增长到 ≈2.5MB，磁盘压力进一步加大）。
+	DEFAULT_TRANSACTION_RETENTION_DAYS = 8
 	DEFAULT_CLEANUP_RUN_HOUR           = 3 // 业务低峰凌晨 3 点（可通过 LSM_CLEANUP_HOUR 环境变量覆盖）
 	// v2.0.62: 每批删除条数从 5000 下调到 50。
 	//
@@ -188,7 +188,7 @@ type LsmTokensServerConfig struct {
 	OpenClawSystemPrompt       string `json:"openClawSystemPrompt,omitempty"`       // 系统提示词（默认 "user"）
 	OpenClawUserPromptTemplate string `json:"openClawUserPromptTemplate,omitempty"` // 用户提示词模板（含 XXXXXXXXX 占位符）
 	// v2.0.47: 过期数据保留天数（浏览记录保留 N 天；0 = 禁用自动清理）
-	TransactionRetentionDays int `json:"transactionRetentionDays"` // 默认 45 天，上限 3650 天（≈10 年）；显式 0 必须持久化
+	TransactionRetentionDays int `json:"transactionRetentionDays"` // 默认 8 天，上限 3650 天（≈10 年）；显式 0 必须持久化
 	// v2.0.76 阶段BD: Agent 合成 Session ID 空闲超时（分钟）。
 	// 同一 userName+modelName 维度超过该时长无请求时，合成 Session 自动过期，
 	// 下次请求生成新的 self_generate_* Session（对话级轮换）。默认 15，上限 1440（24 小时）。
@@ -403,7 +403,8 @@ func getDefaultConfig() *LsmTokensServerConfig {
 		OpenClawModel:              DEFAULT_OPENCLAW_MODEL,
 		OpenClawSystemPrompt:       DEFAULT_OPENCLAW_SYSTEM_PROMPT,
 		OpenClawUserPromptTemplate: "", // 空字符串表示使用内置默认模板
-		// v2.0.47: 过期数据保留天数默认值 45 天（v2.0.61 从 70 调整为 60；v2.0.62 从 60 调整为 45）
+		// v2.0.47: 过期数据保留天数默认值 8 天（v2.0.61 从 70 调整为 60；v2.0.62 从 60 调整为 45；
+		// v2.0.63 从 45 调整为 32；20261125 从 32 调整为 8）
 		TransactionRetentionDays: DEFAULT_TRANSACTION_RETENTION_DAYS,
 		// v2.0.76 阶段BD: Agent 合成 Session 空闲超时默认 15 分钟（与历史硬编码 EconomicSyntheticSessionTTL 一致）
 		AgentSessionIdleTimeoutMinutes: DEFAULT_AGENT_SESSION_IDLE_TIMEOUT_MINUTES,
@@ -790,7 +791,7 @@ func validateAndFixConfig(cfg *LsmTokensServerConfig) bool {
 
 	// v2.0.47: 过期数据保留天数校验（0=禁用自动清理；1-3650 合法；>3650 截断）
 	// 注意：旧配置缺失字段的场景已在 LoadConfig 中通过 rawBytesContainsField 检测并
-	// 提前设置为默认 45 天；此处只校验"显式非法值"。
+	// 提前设置为默认 8 天；此处只校验"显式非法值"。
 	// 用户显式设 0 表示禁用（运维保留全部数据用于审计），不视为非法。
 	if cfg.TransactionRetentionDays < 0 {
 		fmt.Printf("[CONFIG] TransactionRetentionDays %d < 0, using default %d\n", cfg.TransactionRetentionDays, DEFAULT_TRANSACTION_RETENTION_DAYS)
@@ -933,14 +934,14 @@ func LoadConfig(path string) (*LsmTokensServerConfig, error) {
 		cfg.Security = raw.Security
 		// v2.0.47: 过期数据保留天数从 raw 读取
 		// 语义：raw.TransactionRetentionDays < 0 → 非法值由 validateAndFixConfig 修复；
-		//      raw.TransactionRetentionDays == 0 → 旧配置缺失字段，强制启用默认 45 天；
+		//      raw.TransactionRetentionDays == 0 → 旧配置缺失字段，强制启用默认 8 天；
 		//      raw.TransactionRetentionDays > 0 → 用户显式设置（保留原值，含 0=禁用的语义）
 		// 实现：通过与 getDefaultConfig() 默认值对比判断"是否显式设置"。
 		defaults := getDefaultConfig()
 		if rawBytesContainsField(data, "transactionRetentionDays") {
 			cfg.TransactionRetentionDays = raw.TransactionRetentionDays
 		} else {
-			// 旧配置无该字段：强制启用默认 45 天
+			// 旧配置无该字段：强制启用默认 8 天
 			cfg.TransactionRetentionDays = defaults.TransactionRetentionDays
 			fmt.Printf("[CONFIG] transactionRetentionDays missing, enabling default %d days\n", defaults.TransactionRetentionDays)
 		}

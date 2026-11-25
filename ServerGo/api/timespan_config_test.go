@@ -18,7 +18,8 @@ func TestTimeSpanMaxDays(t *testing.T) {
 		retention, want int
 		desc            string
 	}{
-		{32, 33, "默认 32 天保留 → 33 天上限"},
+		{8, 9, "默认 8 天保留 → 9 天上限"},
+		{32, 33, "历史 32 天保留 → 33 天上限"},
 		{45, 46, "45 天保留 → 46 天上限"},
 		{1, 2, "1 天保留 → 2 天上限"},
 		{0, 365, "0=禁用清理 → 回落 365 天统计上限"},
@@ -65,6 +66,38 @@ func TestTimeSpanConfigInterface_Handler(t *testing.T) {
 	}
 	if resp.MinSpanHours != 1 {
 		t.Errorf("min_span_hours = %d, want 1", resp.MinSpanHours)
+	}
+	if resp.Levels != 10 {
+		t.Errorf("levels = %d, want 10", resp.Levels)
+	}
+}
+
+// TestTimeSpanConfigInterface_HandlerRetention8 默认保留期 8 天：档位上限下发 9 天 / 216 小时
+// （transactionRetentionDays 调整后前端动态档位必须随之收缩，不得残留旧的天数上限）
+func TestTimeSpanConfigInterface_HandlerRetention8(t *testing.T) {
+	old := config.G
+	config.G = &config.LsmTokensServerConfig{TransactionRetentionDays: config.DEFAULT_TRANSACTION_RETENTION_DAYS}
+	defer func() { config.G = old }()
+
+	req := httptest.NewRequest(http.MethodGet, "/TimeSpanConfigInterface", nil)
+	rec := httptest.NewRecorder()
+	timeSpanConfigInterfaceHandle(rec, req)
+
+	var resp timeSpanConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response failed: %v", err)
+	}
+	if !resp.Success {
+		t.Fatalf("success = false, body=%s", rec.Body.String())
+	}
+	if resp.TransactionRetentionDays != 8 {
+		t.Errorf("transaction_retention_days = %d, want 8", resp.TransactionRetentionDays)
+	}
+	if resp.MaxSpanDays != 9 {
+		t.Errorf("max_span_days = %d, want 9", resp.MaxSpanDays)
+	}
+	if resp.MaxSpanHours != 216 {
+		t.Errorf("max_span_hours = %d, want 216", resp.MaxSpanHours)
 	}
 	if resp.Levels != 10 {
 		t.Errorf("levels = %d, want 10", resp.Levels)
