@@ -745,6 +745,13 @@ func MCPSpiderWebDataHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseMCPHandlerSem()
 
+	// v2.0.81 懒启动：登记爬虫任务活跃度 —— Chrome 按需启动 + 空闲回收的依据。
+	// 在途任务数 > 0 期间不会回收 Chrome；活跃时间作为空闲计时的锚点。
+	if eng := GetSpiderEngine(); eng != nil {
+		eng.beginTask()
+		defer eng.endTask()
+	}
+
 	// P0: panic recovery — 防止 chromedp 内部 panic 导致 TCP 空响应
 	// v2.0.20: handler 计数 — 用 sync/atomic 标记是否已写入响应；
 	// 防止 handler 中途任何早退路径（如 restart_browser 偶发 RST / 服务重启

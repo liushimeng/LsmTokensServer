@@ -104,8 +104,8 @@
 
 | 文件 | 核心功能 | 主要导出 |
 |------|----------|----------|
-| [`mcp_interface_common.go`](mcp_interface_common.go) | 共享类型（MCPAPIResponse / SpiderSession / InteractiveAction / PageState）+ 会话管理 + 内容提取 + HTTP 辅助 + `StartMCPWebServer` | `MCPAPIResponse`, `SpiderSession`, `getOrCreateSession`, `extractContentSimpleWithLimit`, `StartMCPWebServer` |
-| [`mcp_interface_spiderwebdata.go`](mcp_interface_spiderwebdata.go) | `/SpiderWebData` 接口：请求/响应/Handler | `SpiderWebDataRequest`, `SpiderWebDataResponse`, `MCPSpiderWebDataHandler` |
+| [`mcp_interface_common.go`](mcp_interface_common.go) | 共享类型（MCPAPIResponse / SpiderSession / InteractiveAction / PageState）+ 会话管理 + 内容提取 + HTTP 辅助 + `StartMCPWebServer`；v2.0.81 阶段DF：`/healthz` 提升为顶层 handler（Chrome idle / busy / running 状态透出，未拉起按 200 上报） | `MCPAPIResponse`, `SpiderSession`, `getOrCreateSession`, `extractContentSimpleWithLimit`, `StartMCPWebServer`, `mcpHealthzHandler` |
+| [`mcp_interface_spiderwebdata.go`](mcp_interface_spiderwebdata.go) | `/SpiderWebData` 接口：请求/响应/Handler；v2.0.81 阶段DF：handler 入口登记在途爬虫任务（`beginTask`/`endTask`，空闲回收依据） | `SpiderWebDataRequest`, `SpiderWebDataResponse`, `MCPSpiderWebDataHandler` |
 | [`mcp_interface_getspiderdatasource.go`](mcp_interface_getspiderdatasource.go) | `/GetSpiderDataSource` 接口 | `SpiderDataSourceResponse`, `MCPGetSpiderDataSourceHandler` |
 | [`mcp_interface_inputspiderdailyinfo.go`](mcp_interface_inputspiderdailyinfo.go) | `/InputSpiderDailyInfo` 接口 | `InputSpiderDailyInfoRequest`, `MCPInputSpiderDailyInfoHandler` |
 
@@ -113,7 +113,7 @@
 
 | 文件 | 核心功能 | 主要导出 |
 |------|----------|----------|
-| [`spider_cdp_browser.go`](spider_cdp_browser.go) | Chrome 进程生命周期：startChrome / killChrome / healthCheckLoop | `SpiderEngine.Start/Stop` |
+| [`spider_cdp_browser.go`](spider_cdp_browser.go) | Chrome 进程生命周期：startChrome / killChrome / healthCheckLoop；v2.0.81 阶段DF：**Chrome 按需启动**（`Start` 不再拉起 Chrome，`ensureBrowser` 在首个需要浏览器的任务时拉起）+ 空闲回收（`spiderIdleShutdownSec`，默认 600s）+ 上下文取消幂等（`cancelCDPContextsLocked`：chromedp root CancelFunc 每代只能消费一次） | `SpiderEngine.Start/Stop`, `ensureBrowser`, `ChromeState`, `chromeLaunched`, `beginTask/endTask`, `releaseChromeIfIdle`, `cancelCDPContextsLocked` |
 | [`spider_cdp_engine.go`](spider_cdp_engine.go) | `SpiderEngine` 单例 + `crawlWebDataCDP` fetch 实现 | `GetSpiderEngine`, `crawlWebDataCDP` |
 | [`spider_cdp_actions.go`](spider_cdp_actions.go) | 8 个交互 action 派发（chromedp 实现） | `dispatchCDPAction`, `actionNavigate/Click/Scroll/ScrollTo/FillForm/Extract/Screenshot/GetState` |
 | [`spider_cdp_session.go`](spider_cdp_session.go) | per-session chromedp.Context 绑定 | `attachCDPContext`, `detachCDPContext` |

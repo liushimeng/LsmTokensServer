@@ -393,11 +393,14 @@ func main() {
 	}()
 
 	// ===== 4. 爬虫引擎（CDP）+ MCP handler 限流 =====
+	// v2.0.81 懒启动：Start() 只启动引擎（健康检查 / 孤儿清理循环），**不拉起 Chrome** ——
+	// 首个需要浏览器的爬虫任务到达时才按需启动；任务结束后空闲满 spiderIdleShutdownSec
+	// 由 healthCheckLoop 自动回收（没有爬虫任务就不保留相关进程）。
 	if err := spider.GetSpiderEngine().Start(); err != nil {
-		logger.Printf("[ERROR] Failed to start spider engine (Chrome): %v", err)
+		logger.Printf("[ERROR] Failed to start spider engine: %v", err)
 		logger.Printf("[ERROR] MCP /SpiderWebData will be unavailable")
 	} else {
-		logger.Printf("[INIT] Spider engine (CDP) started")
+		logger.Printf("[INIT] Spider engine (CDP) started (lazy mode: Chrome starts on first spider task)")
 	}
 	maxHandlerConc := 8
 	if cfg.SpiderMaxConcurrency > 0 {

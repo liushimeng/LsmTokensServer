@@ -16,6 +16,7 @@ MCP 爬虫服务基于 Chrome DevTools Protocol (chromedp) + headless Chrome：
 - **鼠标 / 键盘全功能**（v2.0.7）：右键 / 中键 / 双击 / 坐标点击 / 滚轮 / 组合键 / 连续键入
 - **SPA 水合探测**（v2.0.13+）：`wait_for_hydration` 等 React/Next/San/Vue 框架接管信号；v2.0.17 patch 新增 ES Module 加载可见性
 - **MCP 自愈**（v2.0.14）：连续 `context canceled` 时调用 `restart_browser` action
+- **Chrome 按需启动**（v2.0.81）：没有爬虫任务时不运行 Chrome；长时间空闲后的第一个请求会多 1~3 秒冷启动，属正常
 - **主动反反爬**（v2.0.8）：per-session UA 轮换、动态请求头、代理池、指纹轮换、自动重试
 - HTTP 回退路径已移除，Chrome 不可用时直接 `success=false`
 - **调试 / 观察型数据不写入数据库**（v2.0.7）：console_logs / network_log / dom / storage / cookies / eval_result / tabs / extract_list 八个字段只在 `/SpiderWebData` 响应中返回

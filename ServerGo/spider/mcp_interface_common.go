@@ -349,6 +349,8 @@ func captureCrashSnapshot(reqID, url, actionType, sessionID string, attempt int,
 		spiderSessionsMu.RUnlock()
 		snap.ChromeActive = chromeActive
 		snap.Extra["engine_running"] = eng.isRunning
+		// v2.0.81 懒启动：崩溃现场补充 Chrome 运行状态（idle = 尚未拉起）
+		snap.Extra["chrome_state"] = eng.ChromeState()
 		if eng.rootCtx != nil {
 			snap.Extra["root_ctx_err"] = fmt.Sprintf("%v", eng.rootCtx.Err())
 		}
@@ -1528,6 +1530,97 @@ func computeSpiderHealthMetrics() (sessionTotal, chromeActive, semUsed, semCap, 
 	return
 }
 
+// mcpHealthzHandler /healthz：返回 chromedp 内部状态，用于外部看门狗检测服务卡死（v2.0.18）。
+// v2.0.27：补充并发 / 队列指标（chrome_active_sessions / congestion_alert），
+// 便于外部看门狗识别 Chrome 共享冲突；指标含义：
+//   - chrome_active_sessions : cdpTarget 非空的 session 数（真占着 Chrome tab）
+//   - session_total          : spiderSessions 总数（含历史未 detach 的）
+//   - sem_used / sem_capacity / sem_available : 并发槽位占用
+//   - busy_fail_count        : busy 失败计数
+//   - congestion_alert       : sem_used ≥ 80% capacity 或 busy_fail_count > 0 时为 true
+//
+// v2.0.81 懒启动：Chrome 未拉起（chrome_state=idle）是正常待命状态 —— 首个爬虫任务到达时
+// 按需启动 —— 不是故障。此时返回 status=up + chrome_healthy=true + HTTP 200，避免看门狗把
+// 「空闲」误判成「Chrome 挂了」而触发自愈（那会把刚回收的 Chrome 又拉起来）。
+// 只有 Chrome 已拉起（chrome_state=running）才做真实的 CDP 健康探测。
+func mcpHealthzHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	mcpSetNoCacheHeaders(w)
+	engine := GetSpiderEngine()
+	status := map[string]interface{}{
+		"service": "LSM Spider MCP Service",
+		// v2.0.54: 与 config.APP_VERSION 同步（去掉 v 前缀），避免手改漏同步
+		"version":   strings.TrimPrefix(config.APP_VERSION, "v"),
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}
+	// v2.0.34（基于问题分析报告_20260709_162130 §建议-中期 3）：panic 指标对
+	// up/down 两种状态都透传，便于看门狗在 Chrome 未启动时也能看到历史 panic 累计，
+	// 据此识别"持续 panic -> 应停用 MCP Spider 改走 RSS/API 直连"。
+	status["panic_count"] = spiderPanicCount.Load()
+	if ms := spiderLastPanicAtMs.Load(); ms > 0 {
+		status["last_panic_at"] = time.UnixMilli(ms).UTC().Format(time.RFC3339)
+	}
+	// v2.0.47：透传最近一次 panic 现场快照（URL / Attempt / SessionID /
+	// chrome 状态等），外部看门狗一次 GET 即可拿到崩溃上下文，无需 log grep。
+	// 仅在有快照时输出字段（nil → 不写 key，避免 /healthz JSON 污染）。
+	if snap := getLastCrashSnapshot(); snap != nil {
+		status["last_crash_snapshot"] = map[string]interface{}{
+			"request_id":             snap.RequestID,
+			"recorded_at":            time.UnixMilli(snap.RecordedAtMs).UTC().Format(time.RFC3339),
+			"url":                    snap.URL,
+			"action_type":            snap.ActionType,
+			"attempt":                snap.Attempt,
+			"session_id":             snap.SessionID,
+			"panic_value":            snap.PanicValue,
+			"session_count":          snap.SessionCount,
+			"sem_used":               snap.SemUsed,
+			"sem_capacity":           snap.SemCapacity,
+			"busy_fails":             snap.BusyFails,
+			"chrome_active_sessions": snap.ChromeActive,
+			"chrome_pid":             snap.ChromePID,
+			"chrome_ws":              snap.ChromeWS,
+			"extra":                  snap.Extra,
+		}
+	}
+	if engine == nil || !engine.isRunning {
+		status["status"] = "down"
+		status["chrome"] = "not running"
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(status)
+		return
+	}
+	status["status"] = "up"
+	// v2.0.34: 并发指标统一通过顶层 computeSpiderHealthMetrics 聚合（含 chrome_active_sessions / congestion_alert）
+	sessionTotal, chromeActive, semUsed, semCap, busyFails, congestion := computeSpiderHealthMetrics()
+	status["sem_capacity"] = semCap
+	status["sem_used"] = semUsed
+	status["sem_available"] = semCap - semUsed
+	status["busy_fail_count"] = busyFails
+	status["session_total"] = sessionTotal
+	status["chrome_active_sessions"] = chromeActive
+	status["congestion_alert"] = congestion
+
+	// v2.0.81 懒启动：Chrome 未拉起（idle）/ 正在拉起、重启或回收（busy）时不做 CDP 探测，
+	// 按健康上报 —— 服务可随时受理爬虫任务并按需拉起 Chrome。
+	chromeState := engine.ChromeState()
+	status["chrome_state"] = chromeState
+	if chromeState != ChromeStateRunning {
+		status["chrome"] = chromeState
+		status["chrome_healthy"] = true
+		status["chrome_ws"] = ""
+		_ = json.NewEncoder(w).Encode(status)
+		return
+	}
+	status["chrome"] = ChromeStateRunning
+	healthy := engine.checkChromeHealthy(2 * time.Second)
+	status["chrome_healthy"] = healthy
+	status["chrome_ws"] = engine.wsURL
+	if !healthy {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_ = json.NewEncoder(w).Encode(status)
+}
+
 func StartMCPWebServer(listenPort int) {
 	if listenPort <= 0 {
 		listenPort = 29002
@@ -1559,69 +1652,11 @@ func StartMCPWebServer(listenPort int) {
 	//     - busy_fail_count        : busy 失败计数（v2.0.18 原有）
 	//     - congestion_alert       : sem_used ≥ 80% capacity 或 busy_fail_count > 0 时为 true
 	//                              Agent/调度器据此错峰或触发 restart_browser
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		mcpSetNoCacheHeaders(w)
-		engine := GetSpiderEngine()
-		status := map[string]interface{}{
-			"service": "LSM Spider MCP Service",
-			// v2.0.54: 与 config.APP_VERSION 同步（去掉 v 前缀），避免手改漏同步
-			"version":   strings.TrimPrefix(config.APP_VERSION, "v"),
-			"timestamp": time.Now().UTC().Format(time.RFC3339),
-		}
-		// v2.0.34（基于问题分析报告_20260709_162130 §建议-中期 3）：panic 指标对
-		// up/down 两种状态都透传，便于看门狗在 Chrome 未启动时也能看到历史 panic 累计，
-		// 据此识别"持续 panic -> 应停用 MCP Spider 改走 RSS/API 直连"。
-		status["panic_count"] = spiderPanicCount.Load()
-		if ms := spiderLastPanicAtMs.Load(); ms > 0 {
-			status["last_panic_at"] = time.UnixMilli(ms).UTC().Format(time.RFC3339)
-		}
-		// v2.0.47：透传最近一次 panic 现场快照（URL / Attempt / SessionID /
-		// chrome 状态等），外部看门狗一次 GET 即可拿到崩溃上下文，无需 log grep。
-		// 仅在有快照时输出字段（nil → 不写 key，避免 /healthz JSON 污染）。
-		if snap := getLastCrashSnapshot(); snap != nil {
-			status["last_crash_snapshot"] = map[string]interface{}{
-				"request_id":             snap.RequestID,
-				"recorded_at":            time.UnixMilli(snap.RecordedAtMs).UTC().Format(time.RFC3339),
-				"url":                    snap.URL,
-				"action_type":            snap.ActionType,
-				"attempt":                snap.Attempt,
-				"session_id":             snap.SessionID,
-				"panic_value":            snap.PanicValue,
-				"session_count":          snap.SessionCount,
-				"sem_used":               snap.SemUsed,
-				"sem_capacity":           snap.SemCapacity,
-				"busy_fails":             snap.BusyFails,
-				"chrome_active_sessions": snap.ChromeActive,
-				"chrome_pid":             snap.ChromePID,
-				"chrome_ws":              snap.ChromeWS,
-				"extra":                  snap.Extra,
-			}
-		}
-		if engine == nil || !engine.isRunning {
-			status["status"] = "down"
-			status["chrome"] = "not running"
-			w.WriteHeader(http.StatusServiceUnavailable)
-		} else {
-			status["status"] = "up"
-			healthy := engine.checkChromeHealthy(2 * time.Second)
-			status["chrome_healthy"] = healthy
-			status["chrome_ws"] = engine.wsURL
-			// v2.0.34: 并发指标统一通过顶层 computeSpiderHealthMetrics 聚合（含 chrome_active_sessions / congestion_alert）
-			sessionTotal, chromeActive, semUsed, semCap, busyFails, congestion := computeSpiderHealthMetrics()
-			status["sem_capacity"] = semCap
-			status["sem_used"] = semUsed
-			status["sem_available"] = semCap - semUsed
-			status["busy_fail_count"] = busyFails
-			status["session_total"] = sessionTotal
-			status["chrome_active_sessions"] = chromeActive
-			status["congestion_alert"] = congestion
-			if !healthy {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
-		}
-		_ = json.NewEncoder(w).Encode(status)
-	})
+	//     - congestion_alert       : sem_used ≥ 80% capacity 或 busy_fail_count > 0 时为 true
+	//                              Agent/调度器据此错峰或触发 restart_browser
+	// v2.0.81 懒启动：Chrome 未拉起（chrome_state=idle）时 status=up + chrome_healthy=true，
+	// 不做 CDP 探测（详见 mcpHealthzHandler）。
+	mux.HandleFunc("/healthz", mcpHealthzHandler)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

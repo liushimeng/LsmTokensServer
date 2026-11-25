@@ -115,6 +115,18 @@ func dispatchCDPAction(session *SpiderSession, action *InteractiveAction, req *S
 	if !engine.isRunning {
 		return nil, fmt.Errorf("spider engine not running")
 	}
+	// v2.0.81 懒启动：Chrome 未启动（服务启动后尚无爬虫任务 / 空闲回收后）或 rootCtx 已失效
+	//（Chrome 僵死、cascade context canceled）时，先同步按需拉起 / 重建，再进入后续 action。
+	// 并发请求由 e.mu 串行化，只会有一次冷启动；失败则把原因直接透传给 Agent。
+	//
+	// 例外：restart_browser 自身负责重启（含 cascade 强制重启旁路与 5s 门闩），且在 Chrome
+	// 未启动时等价于按需启动（见 actionRestartBrowser），这里不做预拉起 —— 否则会出现
+	// 「ensureBrowser 重建一次 + RestartChrome 再重启一次」的双重重启。
+	if action.Type != ActionTypeRestartBrowser {
+		if err := engine.ensureBrowser(); err != nil {
+			return nil, fmt.Errorf("spider browser unavailable: %w", err)
+		}
+	}
 	// v2.0.19: 引擎 rootCtx 已 cascade canceled（健康检查 loop / RestartChrome 中）
 	// 时直接给出可读错误 + 建议 restart_browser，避免每个 action 重复踩同一颗雷。
 	//

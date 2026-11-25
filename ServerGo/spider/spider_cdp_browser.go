@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,12 +26,16 @@ import (
 
 // SpiderEngine 爬虫引擎（CDP 模式）
 // v2.0.0 重构：从 HTTP-only 切换到 Chrome DevTools Protocol。
-// - 进程内嵌拉起 google-chrome-stable --headless=new
-// - 30s health check loop 自动重启异常 Chrome
-// - 通过 chromedp.NewRemoteAllocator 连接 ws://localhost:9222/
-// - 单个 rootCtx 作为所有 session 上下文的父节点
-// - v2.0.1: 增加 busy 失败计数器，连续 busy 自动重启 Chrome
-// - v2.0.2: 增加 sem 槽位 watchdog，防止 busy 锁死
+//   - 进程内嵌拉起 google-chrome-stable --headless=new
+//   - 30s health check loop 自动重启异常 Chrome
+//   - 通过 chromedp.NewRemoteAllocator 连接 ws://localhost:9222/
+//   - 单个 rootCtx 作为所有 session 上下文的父节点
+//   - v2.0.1: 增加 busy 失败计数器，连续 busy 自动重启 Chrome
+//   - v2.0.2: 增加 sem 槽位 watchdog，防止 busy 锁死
+//   - v2.0.81: Chrome 按需启动（懒启动）—— Start() 不再拉起 Chrome；首个需要浏览器的爬虫任务
+//     经 ensureBrowser 拉起，空闲满 spiderIdleShutdownSec 由 healthCheckLoop 自动回收。
+//     注意：isRunning 表示「引擎已启动（可受理爬虫任务）」，不再等价于「Chrome 进程在跑」；
+//     Chrome 是否在跑以 ChromeState() / chromeLaunched() 为准。
 type SpiderEngine struct {
 	isRunning bool
 
@@ -62,7 +67,24 @@ type SpiderEngine struct {
 	// v2.0.2: sem 槽位占用时间监控（watchdog 用）
 	semAcquireTime map[int]time.Time
 	semWatchdogMu  sync.Mutex
+
+	// v2.0.81 懒启动：爬虫任务活跃度（原子读写，不依赖 e.mu）
+	//   - inflight：处理中的 /SpiderWebData 请求数；> 0 期间禁止空闲回收 Chrome
+	//   - lastActivityUnixNano：最近一次爬虫任务时间（空闲计时锚点）
+	inflight             atomic.Int32
+	lastActivityUnixNano atomic.Int64
 }
+
+// Chrome 运行状态（SpiderEngine.ChromeState 返回值，v2.0.81）
+const (
+	// ChromeStateIdle 尚未拉起：服务启动后还没有爬虫任务，或空闲回收之后。
+	// 属正常待命状态 —— 下一个需要浏览器的爬虫任务到达时按需启动。
+	ChromeStateIdle = "idle"
+	// ChromeStateRunning 已拉起
+	ChromeStateRunning = "running"
+	// ChromeStateBusy 引擎正在拉起 / 重启 / 回收 Chrome（拿不到 e.mu 时的瞬时态）
+	ChromeStateBusy = "busy"
+)
 
 var (
 	spiderEngine     *SpiderEngine
@@ -84,7 +106,17 @@ func GetSpiderEngine() *SpiderEngine {
 	return spiderEngine
 }
 
-// Start 启动爬虫引擎（拉起 Chrome + 30s 健康检查）
+// Start 启动爬虫引擎（v2.0.81 懒启动：不再拉起 Chrome）
+//
+// v2.0.81（阶段DF）：此前服务一启动就拉起 headless Chrome 并常驻（实测连续 7 天
+// 零爬虫任务，却一直占着约 275MB 内存）。改为按需启动：
+//   - 服务启动 / rebuild 后没有爬虫任务 → 系统里不存在任何爬虫 Chrome 进程；
+//   - 首个需要浏览器的爬虫任务到达时由 ensureBrowser 按需拉起（冷启动约 1~3s）；
+//   - 任务结束后空闲满 spiderIdleShutdownSec（默认 600s）由 healthCheckLoop 自动回收。
+//
+// 本函数只做：预解析 Chrome 路径（仅用于启动期诊断）+ 启动健康检查 / 孤儿清理循环。
+// Chrome 路径解析失败不再让引擎启动失败（Chrome 可能晚于服务安装；首个爬虫任务到达时
+// launchChromeLocked 会重新解析并把错误透传给调用方）。
 func (e *SpiderEngine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -94,29 +126,22 @@ func (e *SpiderEngine) Start() error {
 	if config.G == nil {
 		return errors.New("config not loaded")
 	}
-	path, err := resolveChromePath(config.G.SpiderChromePath)
-	if err != nil {
-		return err
+	e.chromePath = ""
+	if path, err := resolveChromePath(config.G.SpiderChromePath); err == nil {
+		e.chromePath = path
+	} else {
+		logger.Printf("[SPIDER] WARN: %v; will retry when the first spider task arrives", err)
 	}
-	e.chromePath = path
-	if err := e.startChromeProcess(); err != nil {
-		return err
-	}
-	wsURL, err := e.waitForChrome(config.G.SpiderCDPStartTimeoutSec)
-	if err != nil {
-		_ = e.killChrome()
-		return err
-	}
-	e.wsURL = wsURL
-	e.allocCtx, e.allocCancel = chromedp.NewRemoteAllocator(context.Background(), wsURL)
-	e.rootCtx, e.rootCancel = chromedp.NewContext(e.allocCtx, chromedp.WithLogf(mcpLogMCP))
+	e.touchActivityLocked()
 	e.healthCtx, e.healthCancel = context.WithCancel(context.Background())
-	go e.healthCheckLoop()
+	// v2.0.81: 循环以启动时的 ctx 作为退出信号（参数传入），而不是每轮重新读 e.healthCtx ——
+	// 否则 Stop() 后再次 Start() 时，旧循环 goroutine 会读到新的 ctx 而永不退出。
+	go e.healthCheckLoop(e.healthCtx)
 	// v2.0.26: 启动孤儿 Chrome 进程定期清理（每 5 分钟扫描一次）
-	go e.orphanChromeCleanupLoop()
+	go e.orphanChromeCleanupLoop(e.healthCtx)
 	e.isRunning = true
 	// v2.0.9: 启动代理池复活 goroutine（仅在配置了代理池时）
-	if config.G != nil && len(config.G.SpiderProxyPool) > 0 {
+	if len(config.G.SpiderProxyPool) > 0 {
 		resurrectSec := config.G.SpiderProxyResurrectAfterSec
 		if resurrectSec <= 0 {
 			resurrectSec = 300
@@ -124,7 +149,8 @@ func (e *SpiderEngine) Start() error {
 		GetProxyPool().startResurrector(resurrectSec)
 		logger.Printf("[SPIDER] Proxy resurrector started (afterSec=%d)", resurrectSec)
 	}
-	logger.Printf("[SPIDER] Spider engine started, ws=%s", wsURL)
+	logger.Printf("[SPIDER] Spider engine started (lazy mode: Chrome starts on first spider task, "+
+		"idle shutdown after %s, cdp port=%d)", e.idleShutdownTimeout(), config.G.SpiderCDPPort)
 	return nil
 }
 
@@ -138,15 +164,276 @@ func (e *SpiderEngine) Stop() {
 	if e.healthCancel != nil {
 		e.healthCancel()
 	}
-	if e.rootCancel != nil {
-		e.rootCancel()
-	}
-	if e.allocCancel != nil {
-		e.allocCancel()
-	}
+	e.cancelCDPContextsLocked()
 	_ = e.killChrome()
 	e.isRunning = false
 	logger.Printf("[SPIDER] Spider engine stopped")
+}
+
+// ==================== v2.0.81：Chrome 按需启动（懒启动）+ 空闲回收 ====================
+//
+// 状态模型（isRunning 与「Chrome 是否在跑」解耦）：
+//
+//	isRunning=false ──Start()──▶ isRunning=true, Chrome=idle ──ensureBrowser()──▶ Chrome=running
+//	                                                                     │                 ▲
+//	                                     healthCheckLoop: 空闲满 spiderIdleShutdownSec ────────┘
+//
+// 所有「拉起 / 重启 / 回收」操作都在 e.mu 临界区内完成，因此并发的首个任务只会有一次冷启动。
+
+// ensureBrowser 确保爬虫 Chrome 处于可用状态（v2.0.81 懒启动核心）。
+//
+// Chrome 未启动（服务启动后尚无爬虫任务 / 空闲回收后）→ 按需启动；已拉起但不可用（进程已死、
+// 不响应，或 rootCtx 已失效）→ 走标准重启路径；已可用 → no-op。并发调用由 e.mu 串行化：
+// 只有第一个调用者真正拉起 / 重启，其余等待后直接复用。
+//
+// 调用约定：
+//   - 调用方不得持有 e.mu（内部加锁）；
+//   - 允许在持有 session.cdpMu 时调用 —— 锁序 cdpMu → e.mu 与既有 RestartChrome 路径一致，
+//     本函数及其内部路径不会获取任何 session 的 cdpMu。
+//
+// 返回 error 表示 Chrome 无法拉起（未安装 / 启动超时 / 引擎未启动），调用方应透传给 Agent。
+func (e *SpiderEngine) ensureBrowser() error {
+	if !e.isRunning {
+		return errors.New("spider engine not running")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isRunning {
+		return errors.New("spider engine not running")
+	}
+	e.touchActivityLocked()
+	if e.chromeCmd == nil {
+		// 从未拉起 / 已被空闲回收：此前不存在本引擎的 Chrome 进程，直接按需启动
+		return e.launchChromeLocked()
+	}
+	if e.browserUpLocked() && e.checkChromeHealthy(lazyHealthProbeTimeout) {
+		return nil
+	}
+	// 已拉起但不可用。懒启动下「已拉起 + 长时间空闲」成为常态，Chrome 若在空闲期间崩溃，
+	// rootCtx 不一定级联取消，所以这里补一次本地探测（/json/version，毫秒级）。
+	// 恢复动作复用标准重启路径（与 healthCheckLoop、crawlWebDataCDP 预检是同一份逻辑：
+	// 含端口静默等待与 about:blank 预热），让「任务到达时发现」与「健康检查发现」行为一致，
+	// 而不是把一次 "chrome not healthy" 抛给 Agent 再等 healthCheckLoop 兜底。
+	logger.Printf("[SPIDER] Chrome is not available at task time, restarting (RestartChrome)...")
+	return e.restartChromeLocked(false)
+}
+
+// lazyHealthProbeTimeout ensureBrowser 对「已拉起」Chrome 做本地存活探测的超时
+const lazyHealthProbeTimeout = 2 * time.Second
+
+// browserUpLocked Chrome 已拉起且 chromedp 上下文仍然有效（调用方须持有 e.mu）
+func (e *SpiderEngine) browserUpLocked() bool {
+	return e.chromeCmd != nil && e.chromeCmd.Process != nil &&
+		e.rootCtx != nil && e.rootCtx.Err() == nil
+}
+
+// currentChromePID 当前 Chrome 主进程 pid（未拉起 / 已回收时为 0）
+func (e *SpiderEngine) currentChromePID() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.chromePIDLocked()
+}
+
+// chromePIDLocked 当前 Chrome 主进程 pid（调用方须持有 e.mu；未拉起 / 已回收时为 0）
+func (e *SpiderEngine) chromePIDLocked() int {
+	if e.chromeCmd != nil && e.chromeCmd.Process != nil {
+		return e.chromeCmd.Process.Pid
+	}
+	return 0
+}
+
+// chromeLaunched Chrome 是否已由本引擎拉起且尚未回收。
+// 不区分进程是否仍存活：已拉起但僵死的状态交给健康检查 / ensureBrowser 处理。
+// 内部阻塞获取 e.mu（引擎正在拉起 / 重启时需等待），只读探测请用 ChromeState()。
+func (e *SpiderEngine) chromeLaunched() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.chromeCmd != nil
+}
+
+// ChromeState 返回爬虫 Chrome 的运行状态（v2.0.81，只读探测：不会触发按需启动）。
+// 使用 TryLock：引擎正在拉起 / 重启 / 回收 Chrome 时（持 e.mu 最长可达 CDP 启动超时）
+// 立即返回 ChromeStateBusy，保证 /healthz 这类看门狗探测不会被冷启动阻塞。
+func (e *SpiderEngine) ChromeState() string {
+	if !e.mu.TryLock() {
+		return ChromeStateBusy
+	}
+	defer e.mu.Unlock()
+	if e.chromeCmd == nil {
+		return ChromeStateIdle
+	}
+	return ChromeStateRunning
+}
+
+// launchChromeLocked 按需启动 Chrome 并建立 chromedp allocator / rootCtx（调用方须持有 e.mu）。
+//
+// 只用于「此前没有本引擎 Chrome 进程」的场景：懒启动首次拉起 / 空闲回收后重新拉起。
+// 「已拉起但已死 / 不响应」的恢复走 restartChromeLocked（标准重启路径），不要用本函数。
+// 与标准重启的差异：
+//   - 端口空闲时立即启动，不做重启前的 500ms 初始静默（冷启动更快）；
+//   - 失败时回滚到「未启动」状态（killChrome），不留下孤儿进程。
+func (e *SpiderEngine) launchChromeLocked() error {
+	if config.G == nil {
+		return errors.New("config not loaded")
+	}
+	if e.chromePath == "" {
+		// Start() 时 Chrome 可能尚未安装：每次拉起前重新解析
+		path, err := resolveChromePath(config.G.SpiderChromePath)
+		if err != nil {
+			return fmt.Errorf("chrome not available: %w", err)
+		}
+		e.chromePath = path
+	}
+	// 兜底清理：释放残留的旧上下文，清掉可能占用端口的进程
+	//（例如上一轮服务被 SIGKILL 后遗留的孤儿 Chrome）
+	e.cancelCDPContextsLocked()
+	_ = e.killChrome()
+	if err := waitCDPPortReleased(); err != nil {
+		return err
+	}
+	if err := e.startChromeProcess(); err != nil {
+		return err
+	}
+	pid := e.chromeCmd.Process.Pid
+	wsURL, err := e.waitForChrome(config.G.SpiderCDPStartTimeoutSec)
+	if err != nil {
+		_ = e.killChrome()
+		return fmt.Errorf("chrome start failed: %w", err)
+	}
+	e.allocCtx, e.allocCancel = chromedp.NewRemoteAllocator(context.Background(), wsURL)
+	e.rootCtx, e.rootCancel = chromedp.NewContext(e.allocCtx, chromedp.WithLogf(mcpLogMCP))
+	e.wsURL = wsURL
+	e.resetCountersLocked()
+	// 旧 tab 已随旧进程消失：让残留 session 在下次 attachCDPContext 时重建
+	detachAllSpiderSessions()
+	logger.Printf("[SPIDER] Chrome started on demand: pid=%d port=%d ws=%s",
+		pid, config.G.SpiderCDPPort, wsURL)
+	return nil
+}
+
+// cancelCDPContextsLocked 取消当前这一代 chromedp allocator / rootCtx 并清空 wsURL
+// （调用方须持有 e.mu；可重复调用，每一代只真正取消一次）。
+//
+// v2.0.81 关键约束：chromedp.NewContext 返回的 CancelFunc（cancelWait）内部会 `<-c.allocated`
+// 等待浏览器停止。对 RemoteAllocator 下的 root context，该 channel 是「容量 1、预置一个值、
+// 永不关闭」的 —— 同一个 CancelFunc 只能消费一次，第二次调用会永久阻塞，且此时持有 e.mu，
+// 整个爬虫引擎随之死锁（healthCheckLoop / RestartChrome / ensureBrowser 全部卡在拿锁上）。
+// 因此这里取出句柄后立即置 nil，保证每一代上下文只被取消一次。
+// （此前 restartChromeCommon 的 forced 路径会对同一代 rootCancel 调用两次，存在同样隐患；
+// 懒启动的「空闲回收 → 再次拉起」也会再次走到这里，由集成测试实际暴露。）
+//
+// 上下文对象本身只取消、不置 nil：其它 goroutine 会不加锁读 engine.rootCtx，保留「已取消的非
+// nil 上下文」对它们是安全的（Err() 返回 context.Canceled），置 nil 反而可能引发空指针。
+func (e *SpiderEngine) cancelCDPContextsLocked() {
+	rootCancel, allocCancel := e.rootCancel, e.allocCancel
+	e.rootCancel, e.allocCancel = nil, nil
+	if rootCancel != nil {
+		rootCancel()
+	}
+	if allocCancel != nil {
+		allocCancel()
+	}
+	e.wsURL = ""
+}
+
+// resetCountersLocked 重置 busy 失败计数与 sem 槽位占用监控（调用方须持有 e.mu）
+func (e *SpiderEngine) resetCountersLocked() {
+	e.busyMu.Lock()
+	e.busyFailCount = 0
+	e.busyMu.Unlock()
+	e.semWatchdogMu.Lock()
+	e.semAcquireTime = make(map[int]time.Time)
+	e.semWatchdogMu.Unlock()
+}
+
+// touchActivityLocked 刷新「最近一次爬虫任务」时间（调用方须持有 e.mu）
+func (e *SpiderEngine) touchActivityLocked() {
+	e.lastActivityUnixNano.Store(time.Now().UnixNano())
+}
+
+// beginTask 登记一个爬虫任务开始（v2.0.81）：刷新活跃时间 + 在途计数。
+// 在途任务数 > 0 期间不会回收 Chrome；活跃时间是空闲计时的锚点。
+func (e *SpiderEngine) beginTask() {
+	e.lastActivityUnixNano.Store(time.Now().UnixNano())
+	e.inflight.Add(1)
+}
+
+// endTask 登记一个爬虫任务结束（与 beginTask 成对调用）
+func (e *SpiderEngine) endTask() {
+	e.inflight.Add(-1)
+}
+
+// idleShutdownTimeout 返回空闲回收阈值；<= 0 表示禁用（Chrome 一旦启动常驻）。
+func (e *SpiderEngine) idleShutdownTimeout() time.Duration {
+	if config.G == nil {
+		return 0
+	}
+	sec := config.G.SpiderIdleShutdownSec
+	if sec < 0 {
+		return 0
+	}
+	if sec == 0 {
+		sec = config.DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// idleShutdownDueLocked 是否满足空闲回收条件（调用方须持有 e.mu）：
+// 已启用空闲回收 + Chrome 已拉起 + 没有在途爬虫任务 + 距最近一次任务已满空闲阈值。
+func (e *SpiderEngine) idleShutdownDueLocked() bool {
+	idle := e.idleShutdownTimeout()
+	if idle <= 0 || e.chromeCmd == nil || e.inflight.Load() > 0 {
+		return false
+	}
+	last := e.lastActivityUnixNano.Load()
+	if last <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) >= idle
+}
+
+// releaseChromeIfIdle 空闲回收：满足条件时停止 Chrome 并返回 true（healthCheckLoop 每轮调用）。
+func (e *SpiderEngine) releaseChromeIfIdle() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isRunning || !e.idleShutdownDueLocked() {
+		return false
+	}
+	e.shutdownChromeLocked()
+	return true
+}
+
+// shutdownChromeLocked 停止 Chrome 并释放其 CDP 上下文与 session tab（调用方须持有 e.mu）。
+// 下一个需要浏览器的爬虫任务到达时由 ensureBrowser 重新拉起。
+func (e *SpiderEngine) shutdownChromeLocked() {
+	pid := e.chromePIDLocked()
+	e.cancelCDPContextsLocked()
+	_ = e.killChrome()
+	e.resetCountersLocked()
+	// 旧 tab 已随进程消失：让残留 session 在下次 attachCDPContext 时重建
+	detachAllSpiderSessions()
+	logger.Printf("[SPIDER] Chrome released after %s without spider tasks (pid=%d); "+
+		"it will be started again on the next task", e.idleShutdownTimeout(), pid)
+}
+
+// waitCDPPortReleased 等待 CDP 端口被释放（killChrome 之后旧 Chrome 子进程可能滞后退出）。
+// 端口空闲时立即返回；最多等 15 秒（与 restartChromeCommon 的上限一致）。
+func waitCDPPortReleased() error {
+	if config.G == nil || config.G.SpiderCDPPort <= 0 {
+		return nil
+	}
+	port := config.G.SpiderCDPPort
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	for i := 0; i < 15; i++ {
+		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+		if err != nil {
+			return nil // 端口已释放
+		}
+		conn.Close()
+		logger.Printf("[SPIDER] CDP port %d still in use before chrome start, waiting... (%d/15)", port, i+1)
+		time.Sleep(1 * time.Second)
+	}
+	return fmt.Errorf("CDP port %d still occupied after 15s; an old Chrome process may not have exited", port)
 }
 
 // ==================== Chrome 进程管理 ====================
@@ -259,8 +546,12 @@ func (e *SpiderEngine) startChromeProcess() error {
 		args = append(args, config.G.SpiderChromeCustomArgs...)
 	}
 	e.chromeCmd = exec.Command(e.chromePath, args...)
-	e.chromeCmd.Stdout = os.NewFile(0, os.DevNull) // 防止子进程继承 stdout
-	e.chromeCmd.Stderr = os.NewFile(0, os.DevNull)
+	// v2.0.81：子进程的 stdout / stderr 保持 nil —— exec 会把它们接到 /dev/null，同样不会继承
+	// 本进程的输出。此前写的是 `os.NewFile(0, os.DevNull)`：它包的是**本进程的 fd 0**，而
+	// *os.File 带 finalizer，killChrome 丢弃 chromeCmd 后 GC 会把服务进程的 fd 0 关掉；之后
+	// 复用了 fd 0 的 socket / 文件（如 chromedp 到 Chrome 的连接）会在下一次重启时被误关，
+	// 表现为 "write tcp ...: write: bad file descriptor"、进行中的抓取卡到超时。
+	//（回归用例：TestLazyChrome_ChromeLaunchKeepsStdinOpen）
 	e.chromeCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := e.chromeCmd.Start(); err != nil {
 		return fmt.Errorf("start chrome failed: %w", err)
@@ -332,14 +623,17 @@ func (e *SpiderEngine) detectChromeVersion() string {
 // e.chromeCmd 为 nil 时旧 Chrome 可能仍在监听 CDP 端口，导致 restart_browser
 // 返回 success 但后续 CDP 操作全部 context canceled / bad file descriptor。
 func (e *SpiderEngine) killChrome() error {
-	if e.chromeCmd != nil && e.chromeCmd.Process != nil {
-		pid := e.chromeCmd.Process.Pid
+	// v2.0.81: 先取局部变量再开 goroutine —— 下面 1s 超时后会把 e.chromeCmd 置 nil，
+	// 若 Wait goroutine 届时才读 e.chromeCmd 会空指针。
+	cmd := e.chromeCmd
+	if cmd != nil && cmd.Process != nil {
+		pid := cmd.Process.Pid
 		// 先 SIGTERM 给机会清理
-		_ = e.chromeCmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
 		// 兜底：1s 后 SIGKILL 整组
 		done := make(chan struct{})
 		go func() {
-			_ = e.chromeCmd.Wait()
+			_ = cmd.Wait()
 			close(done)
 		}()
 		select {
@@ -556,14 +850,28 @@ func (e *SpiderEngine) checkChromeHealthy(timeout time.Duration) bool {
 // healthCheckLoop 周期性健康检查 + 自动重启
 // v2.0.1: 增加 busy 状态监控，连续 busy 失败也触发重启
 // v2.0.2: 增加 sem 槽位 watchdog，持有超过 8 分钟强制释放
-func (e *SpiderEngine) healthCheckLoop() {
+func (e *SpiderEngine) healthCheckLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Duration(config.G.SpiderCDPHealthCheckSec) * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-e.healthCtx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// v2.0.81 懒启动：空闲回收 + 未拉起时跳过健康检查
+			//
+			// ① 空闲回收：没有在途爬虫任务且距最近一次任务已满 spiderIdleShutdownSec → 停掉 Chrome，
+			//    下一个任务到达时由 ensureBrowser 重新拉起（没有爬虫任务就不保留相关进程）。
+			// ② Chrome 尚未拉起（服务启动后还没有爬虫任务 / 刚被回收）→ 无需健康检查与重启。
+			//    否则 checkChromeHealthy 必然失败，会把刚回收的 Chrome 立刻拉起来。
+			if e.releaseChromeIfIdle() || !e.chromeLaunched() {
+				e.logSpiderEngineStatus()
+				continue
+			}
+			// v2.0.81：健康探测与随后的重启之间不持 e.mu。记下探测时的 pid，重启前复核 ——
+			// 探测期间 Chrome 若已被其它路径替换（如任务到达时的 ensureBrowser 自愈），
+			// 基于「旧进程」的不健康结论就已过期，不能拿来再杀一次新进程。
+			pidAtCheck := e.currentChromePID()
 			needRestart := false
 			if !e.checkChromeHealthy(3 * time.Second) {
 				logger.Printf("[SPIDER] Chrome unhealthy, will restart...")
@@ -587,46 +895,51 @@ func (e *SpiderEngine) healthCheckLoop() {
 				continue
 			}
 			logger.Printf("[SPIDER] Restarting Chrome...")
-			e.mu.Lock()
-			_ = e.killChrome()
-			if err := e.startChromeProcess(); err != nil {
-				logger.Printf("[SPIDER] restart failed: %v", err)
-				e.mu.Unlock()
-				continue
-			}
-			wsURL, err := e.waitForChrome(config.G.SpiderCDPStartTimeoutSec)
-			if err != nil {
-				logger.Printf("[SPIDER] wait for chrome failed after restart: %v", err)
-				e.mu.Unlock()
-				continue
-			}
-			// 重建 allocator + rootCtx（old session ctx 会因 rootCancel 级联失效，由下次 attachCDPContext 重建）
-			if e.allocCancel != nil {
-				e.allocCancel()
-			}
-			if e.rootCancel != nil {
-				e.rootCancel()
-			}
-			e.allocCtx, e.allocCancel = chromedp.NewRemoteAllocator(context.Background(), wsURL)
-			e.rootCtx, e.rootCancel = chromedp.NewContext(e.allocCtx, chromedp.WithLogf(mcpLogMCP))
-			e.wsURL = wsURL
-			// 重置 busy 计数和 sem 监控
-			e.busyMu.Lock()
-			e.busyFailCount = 0
-			e.busyMu.Unlock()
-			e.semWatchdogMu.Lock()
-			e.semAcquireTime = make(map[int]time.Time)
-			e.semWatchdogMu.Unlock()
-			// v2.0.17 补丁：主动 detach 所有 session 的 cdpCtx/cdpCancel/cdpTarget。
-			// 只重置 fpApplied 不够 —— actionRestartBrowser / eval / network_log 等
-			// 在重启与下次 navigate 之间复用旧 ctx 时，runWithSession 会拿到已死 ctx
-			// 返回空响应或触发 nil pointer（见问题分析报告_20260627_120444）。
-			// 显式 detach 让下一个 action 必须经 attachCDPContext 重建新 tab。
-			detachAllSpiderSessions()
-			e.mu.Unlock()
-			logger.Printf("[SPIDER] Chrome restarted, ws=%s", wsURL)
+			e.restartChromeFromHealthCheck(pidAtCheck)
 		}
 	}
+}
+
+// restartChromeFromHealthCheck 健康检查循环专用的重启（调用方不得持有 e.mu）。
+//
+// v2.0.81：pidAtCheck 是本轮健康探测开始时的 Chrome 主进程 pid。探测与重启之间不持锁，
+// 探测期间 Chrome 可能已被其它路径替换 —— 最典型的是「任务到达时 ensureBrowser 发现 Chrome
+// 已死并同步重启」。此时基于旧进程得出的「不健康」结论已经过期，再照它去重启就会把刚恢复的
+// 新进程再杀一次、打断正在执行的任务（集成测试在 1 秒健康检查周期下实际复现）。
+// 因此加锁后先复核：进程已换人则本轮结论作废。
+func (e *SpiderEngine) restartChromeFromHealthCheck(pidAtCheck int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cur := e.chromePIDLocked(); cur != pidAtCheck {
+		logger.Printf("[SPIDER] Chrome was replaced during the health check (pid %d -> %d), skipping restart",
+			pidAtCheck, cur)
+		return
+	}
+	_ = e.killChrome()
+	if err := e.startChromeProcess(); err != nil {
+		logger.Printf("[SPIDER] restart failed: %v", err)
+		return
+	}
+	wsURL, err := e.waitForChrome(config.G.SpiderCDPStartTimeoutSec)
+	if err != nil {
+		logger.Printf("[SPIDER] wait for chrome failed after restart: %v", err)
+		return
+	}
+	// 重建 allocator + rootCtx（old session ctx 会因 rootCancel 级联失效，由下次 attachCDPContext 重建）
+	// v2.0.81: 统一经 cancelCDPContextsLocked 取消旧上下文（每代只取消一次，见其注释）
+	e.cancelCDPContextsLocked()
+	e.allocCtx, e.allocCancel = chromedp.NewRemoteAllocator(context.Background(), wsURL)
+	e.rootCtx, e.rootCancel = chromedp.NewContext(e.allocCtx, chromedp.WithLogf(mcpLogMCP))
+	e.wsURL = wsURL
+	// 重置 busy 计数和 sem 监控
+	e.resetCountersLocked()
+	// v2.0.17 补丁：主动 detach 所有 session 的 cdpCtx/cdpCancel/cdpTarget。
+	// 只重置 fpApplied 不够 —— actionRestartBrowser / eval / network_log 等
+	// 在重启与下次 navigate 之间复用旧 ctx 时，runWithSession 会拿到已死 ctx
+	// 返回空响应或触发 nil pointer（见问题分析报告_20260627_120444）。
+	// 显式 detach 让下一个 action 必须经 attachCDPContext 重建新 tab。
+	detachAllSpiderSessions()
+	logger.Printf("[SPIDER] Chrome restarted, ws=%s", wsURL)
 }
 
 // recordContextCanceledFailure 记录 chromedp 级联取消错误，
@@ -723,16 +1036,18 @@ func (e *SpiderEngine) restartChromeForced() error {
 func (e *SpiderEngine) restartChromeCommon(forced bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.restartChromeLocked(forced)
+}
 
+// restartChromeLocked 是 restartChromeCommon 的函数体（调用方须持有 e.mu）。
+// v2.0.81：抽出这一层，让 ensureBrowser 在已持 e.mu 时也能复用同一条标准重启路径 ——
+// 任务到达时发现 Chrome 已死 / 不响应，走与 healthCheckLoop 完全一致的重启流程。
+func (e *SpiderEngine) restartChromeLocked(forced bool) error {
 	if forced {
 		// cascade 状态：先 cancel 老 rootCtx/allocCtx，避免新 rootCtx 与老
 		// rootCtx 切换瞬间 chromedp target 混用。
-		if e.rootCancel != nil {
-			e.rootCancel()
-		}
-		if e.allocCancel != nil {
-			e.allocCancel()
-		}
+		// v2.0.81: 统一经 cancelCDPContextsLocked 取消旧上下文（每代只取消一次，见其注释）
+		e.cancelCDPContextsLocked()
 		// cascade 下 chrome 进程可能已死 / 半挂，killChrome 失败也继续走流程。
 		_ = e.killChrome()
 	} else {
@@ -772,12 +1087,8 @@ func (e *SpiderEngine) restartChromeCommon(forced bool) error {
 	if err != nil {
 		return fmt.Errorf("restart: waitForChrome failed: %w", err)
 	}
-	if e.allocCancel != nil {
-		e.allocCancel()
-	}
-	if e.rootCancel != nil {
-		e.rootCancel()
-	}
+	// v2.0.81: 统一经 cancelCDPContextsLocked 取消旧上下文（每代只取消一次，见其注释）
+	e.cancelCDPContextsLocked()
 	e.allocCtx, e.allocCancel = chromedp.NewRemoteAllocator(context.Background(), wsURL)
 	e.rootCtx, e.rootCancel = chromedp.NewContext(e.allocCtx, chromedp.WithLogf(mcpLogMCP))
 	e.wsURL = wsURL
@@ -839,9 +1150,12 @@ func (e *SpiderEngine) KillTabOnly() error {
 }
 
 // waitReady 快速健康检查（带 sem 占用）
+// v2.0.81 懒启动：Chrome 未启动时先按需拉起（冷启动约 1~3s，上限 spiderCDPStartTimeoutSec），
+// 再做快速健康检查。本函数是 crawlWebDataCDP* / attachCDPContext 的统一入口，
+// 因此所有需要浏览器的路径即使绕过 dispatchCDPAction 也会自动触发懒启动。
 func (e *SpiderEngine) waitReady(timeout time.Duration) error {
-	if !e.isRunning {
-		return errors.New("spider engine not running")
+	if err := e.ensureBrowser(); err != nil {
+		return err
 	}
 	if !e.checkChromeHealthy(timeout) {
 		return errors.New("chrome not healthy")
@@ -912,12 +1226,12 @@ func (e *SpiderEngine) checkSemWatchdog() {
 //
 // 安全守卫：只杀 --remote-debugging-port=<config.G.SpiderCDPPort> 匹配的 Chrome 进程，
 // 避免误杀用户手动启动的 Chrome 浏览器。
-func (e *SpiderEngine) orphanChromeCleanupLoop() {
+func (e *SpiderEngine) orphanChromeCleanupLoop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-e.healthCtx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			e.cleanOrphanChromeProcesses()
@@ -1036,13 +1350,18 @@ func (e *SpiderEngine) logSpiderEngineStatus() {
 	sessionCount := len(spiderSessions)
 	spiderSessionsMu.RUnlock()
 
+	// v2.0.81：状态行追加 chrome=idle|running（idle = 懒启动待命，尚未拉起）
 	var chromePID int
+	chromeState := ChromeStateIdle
 	e.mu.Lock()
-	if e.chromeCmd != nil && e.chromeCmd.Process != nil {
-		chromePID = e.chromeCmd.Process.Pid
+	if e.chromeCmd != nil {
+		chromeState = ChromeStateRunning
+		if e.chromeCmd.Process != nil {
+			chromePID = e.chromeCmd.Process.Pid
+		}
 	}
 	e.mu.Unlock()
 
-	logger.Printf("[SPIDER] engine status: chrome_pid=%d sem_used=%d/%d sessions=%d busy_count=%d",
-		chromePID, semUsed, semCap, sessionCount, e.busyFailCount)
+	logger.Printf("[SPIDER] engine status: chrome_pid=%d sem_used=%d/%d sessions=%d busy_count=%d chrome=%s",
+		chromePID, semUsed, semCap, sessionCount, e.busyFailCount, chromeState)
 }

@@ -35,6 +35,7 @@
   "spiderChromeUserDataDir": "/tmp/lsm-spider-chrome",
   "spiderCDPHealthCheckSec": 30,
   "spiderCDPStartTimeoutSec": 30,
+  "spiderIdleShutdownSec": 600,
   "spiderHandlerTimeoutSec": 180,
   "spiderMaxConcurrency": 8,
   "spiderChromeCustomArgs": null,

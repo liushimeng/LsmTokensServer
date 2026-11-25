@@ -42,6 +42,7 @@ const (
 	DEFAULT_SPIDER_CHROME_DATA       = "/tmp/lsm-spider-chrome"
 	DEFAULT_SPIDER_HEALTH_SEC        = 30
 	DEFAULT_SPIDER_START_TO          = 30
+	DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC = 600 // Chrome 空闲回收阈值（秒）：无爬虫任务满 N 秒后停止进程，与爬虫 session TTL(10min) 对齐
 	DEFAULT_SPIDER_HANDLER_TIMEOUT   = 180
 	DEFAULT_SPIDER_RSS_FETCH_TIMEOUT = 15
 	DEFAULT_SPIDER_MAX_CONCURRENCY   = 8
@@ -137,6 +138,7 @@ type LsmTokensServerConfig struct {
 	SpiderChromeUserDataDir  string        `json:"spiderChromeUserDataDir"`
 	SpiderCDPHealthCheckSec  int           `json:"spiderCDPHealthCheckSec"`
 	SpiderCDPStartTimeoutSec int           `json:"spiderCDPStartTimeoutSec"`
+	SpiderIdleShutdownSec     int           `json:"spiderIdleShutdownSec,omitempty"` // Chrome 空闲回收秒数（v2.0.81 懒启动）：缺省 600；<600 提到 600；-1 禁用
 	SpiderHandlerTimeoutSec  int           `json:"spiderHandlerTimeoutSec"`
 	SpiderMaxConcurrency     int           `json:"spiderMaxConcurrency"`
 	SpiderChromeCustomArgs   []string      `json:"spiderChromeCustomArgs"` // 额外 Chrome 启动参数（如代理、stealth flags）
@@ -247,6 +249,7 @@ type rawLsmTokensServerConfig struct {
 	SpiderChromeUserDataDir  string        `json:"spiderChromeUserDataDir"`
 	SpiderCDPHealthCheckSec  int           `json:"spiderCDPHealthCheckSec"`
 	SpiderCDPStartTimeoutSec int           `json:"spiderCDPStartTimeoutSec"`
+	SpiderIdleShutdownSec     int           `json:"spiderIdleShutdownSec,omitempty"` // Chrome 空闲回收秒数（v2.0.81 懒启动）：缺省 600；<600 提到 600；-1 禁用
 	SpiderHandlerTimeoutSec  int           `json:"spiderHandlerTimeoutSec"`
 	SpiderMaxConcurrency     int           `json:"spiderMaxConcurrency"`
 	SpiderChromeCustomArgs   []string      `json:"spiderChromeCustomArgs"` // 额外 Chrome 启动参数（如代理、stealth flags）
@@ -347,6 +350,7 @@ func getDefaultConfig() *LsmTokensServerConfig {
 		SpiderChromeUserDataDir:  DEFAULT_SPIDER_CHROME_DATA,
 		SpiderCDPHealthCheckSec:  DEFAULT_SPIDER_HEALTH_SEC,
 		SpiderCDPStartTimeoutSec: DEFAULT_SPIDER_START_TO,
+		SpiderIdleShutdownSec:    DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC,
 		SpiderHandlerTimeoutSec:  DEFAULT_SPIDER_HANDLER_TIMEOUT,
 		SpiderMaxConcurrency:     DEFAULT_SPIDER_MAX_CONCURRENCY,
 		SpiderChromeCustomArgs:   []string{},
@@ -557,6 +561,31 @@ func validateAndFixConfig(cfg *LsmTokensServerConfig) bool {
 	if cfg.SpiderCDPStartTimeoutSec <= 0 {
 		fmt.Printf("[CONFIG] SpiderCDPStartTimeoutSec %d invalid, using default %d\n", cfg.SpiderCDPStartTimeoutSec, defaults.SpiderCDPStartTimeoutSec)
 		cfg.SpiderCDPStartTimeoutSec = defaults.SpiderCDPStartTimeoutSec
+		fixed = true
+	}
+	// v2.0.81 阶段DF：Chrome 空闲回收阈值（懒启动 —— 没有爬虫任务就不保留 Chrome 进程）
+	//   缺省/0        → 默认 600s
+	//   负值（如 -1） → 禁用空闲回收（Chrome 一旦启动常驻）
+	//   0 < N < 600   → 提到 600s。下限与爬虫 session TTL（10 分钟）对齐：回收发生时 session 必然已过期，
+	//                   不会打断仍在进行的多步交互
+	//   N > 86400     → 封顶 1 天
+	if cfg.SpiderIdleShutdownSec == 0 {
+		fmt.Printf("[CONFIG] SpiderIdleShutdownSec not set, using default %d\n", DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC)
+		cfg.SpiderIdleShutdownSec = DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC
+		fixed = true
+	} else if cfg.SpiderIdleShutdownSec < 0 {
+		if cfg.SpiderIdleShutdownSec != -1 {
+		fmt.Printf("[CONFIG] SpiderIdleShutdownSec %d < 0, normalizing to -1 (disabled)\n", cfg.SpiderIdleShutdownSec)
+		cfg.SpiderIdleShutdownSec = -1
+			fixed = true
+		}
+	} else if cfg.SpiderIdleShutdownSec < DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC {
+		fmt.Printf("[CONFIG] SpiderIdleShutdownSec %d too small, clamping to %d (spider session TTL)\n", cfg.SpiderIdleShutdownSec, DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC)
+		cfg.SpiderIdleShutdownSec = DEFAULT_SPIDER_IDLE_SHUTDOWN_SEC
+		fixed = true
+	} else if cfg.SpiderIdleShutdownSec > 86400 {
+		fmt.Printf("[CONFIG] SpiderIdleShutdownSec %d too large, capping at 86400\n", cfg.SpiderIdleShutdownSec)
+		cfg.SpiderIdleShutdownSec = 86400
 		fixed = true
 	}
 	if cfg.SpiderHandlerTimeoutSec <= 0 {
@@ -855,6 +884,7 @@ func LoadConfig(path string) (*LsmTokensServerConfig, error) {
 		cfg.SpiderChromeUserDataDir = raw.SpiderChromeUserDataDir
 		cfg.SpiderCDPHealthCheckSec = raw.SpiderCDPHealthCheckSec
 		cfg.SpiderCDPStartTimeoutSec = raw.SpiderCDPStartTimeoutSec
+		cfg.SpiderIdleShutdownSec = raw.SpiderIdleShutdownSec
 		cfg.SpiderHandlerTimeoutSec = raw.SpiderHandlerTimeoutSec
 		cfg.SpiderMaxConcurrency = raw.SpiderMaxConcurrency
 		cfg.SpiderChromeCustomArgs = raw.SpiderChromeCustomArgs

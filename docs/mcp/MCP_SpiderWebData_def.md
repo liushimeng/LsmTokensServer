@@ -19,6 +19,7 @@
 - **主动反反爬**（v2.0.8）：per-session UA 轮换、动态请求头、代理池、行为抖动、指纹轮换、反爬自动重试
 - **客户端水合探测**（v2.0.13+）：`wait_for_hydration` 等待 SPA 框架接管；v2.0.17 patch 新增 ES Module 加载可见性
 - **MCP 浏览器自愈**（v2.0.14）：级联 `context canceled` 时用 `restart_browser` 主动恢复
+- **Chrome 按需启动**（v2.0.81）：服务启动后没有爬虫任务时不运行 Chrome；首个需要浏览器的请求先拉起（约 1~3 秒），任务结束空闲满 `spiderIdleShutdownSec`（默认 10 分钟）自动回收。`restart_browser` 在 Chrome 未运行时等价于启动（响应 `title: "Chrome started"`）
 - 原始数据返回给 Agent，**不写入数据库**（Agent 自行决定调用 `/InputSpiderDailyInfo`）
 
 ## 请求参数

@@ -29,7 +29,7 @@ LsmTokensServer 是开源 AI Tokens 代理与管理服务，前后端分离架�
 - 完整规则、禁止场景、多 Agent 协调规则见 [`AGENTS.md`](AGENTS.md) §「rebuild_restart_app.sh 服务中断规则」。
 
 ### 2.2 端口规范
-管理端 `9101`、AI 代理 `29000`（HTTP）/`29003`（HTTPS）、用户端 `29001`、MCP `29002`、爬虫 CDP `9222`。
+管理端 `9101`、AI 代理 `29000`（HTTP）/`29003`（HTTPS）、用户端 `29001`、MCP `29002`、爬虫 CDP `9222`（**按需启动**：服务启动后没有爬虫任务时该端口不监听、没有爬虫 Chrome 进程，属正常，见 §2.7）。
 
 ### 2.3 敏感信息严禁提交
 以下文件/目录绝不能提交到 git（已在 `.gitignore` 中）：
@@ -59,6 +59,15 @@ LsmTokensServer 是开源 AI Tokens 代理与管理服务，前后端分离架�
 - **API Key / JWT 密钥生成禁止时间戳降级**：`crypto/rand` 失败必须返回错误。
 - `tmpPlan/`、`.env` 已加入 `.gitignore`，方案文档与本地密钥文件严禁入库。
 - 完整规范见 [`docs/开发指南/SECURITY.md`](docs/开发指南/SECURITY.md)。
+
+### 2.7 爬虫 Chrome 按需启动（阶段DF/v2.0.81 起强制）
+- **没有爬虫任务就不保留爬虫 Chrome 进程**：`SpiderEngine.Start()` 只启动引擎（健康检查 / 孤儿清理循环），**禁止**在其中或任何服务启动路径拉起 Chrome。
+- **需要浏览器的新路径必须先经 `engine.ensureBrowser()`**（`waitReady` / `dispatchCDPAction` 已接入）；直接使用 `engine.rootCtx` 的代码须保证此前调用过它。
+- **空闲回收**：无在途爬虫任务且距最近一次任务满 `spiderIdleShutdownSec`（默认 600，下限 600 与 session TTL 对齐）自动停止 Chrome；新增长驻在途操作时用 `beginTask()`/`endTask()` 登记，否则可能被回收打断。
+- **chromedp 上下文取消只走 `cancelCDPContextsLocked()`**：`chromedp.NewContext` 的 CancelFunc 同一代只能调用一次，第二次会永久阻塞并持有引擎锁。
+- **禁止用 `os.NewFile(0, …)` 给子进程当输出**：`*os.File` 带 finalizer，对象被 GC 回收时会关掉服务进程的 fd 0，之后复用该 fd 的连接会被误关（`write: bad file descriptor`）。`exec.Cmd` 的 `Stdout`/`Stderr` 留 nil 即接到 `/dev/null`。
+- **排查 `chrome` 进程**：`--user-data-dir=/tmp/lsm-spider-chrome` 才是本工程爬虫（父进程 `LsmTokensServer`）；其它 `user-data-dir` 的 headless Chrome 不是本工程的（多为 Agent 会话遗留的验收浏览器）。`/healthz` 在 Chrome 未拉起时返回 200 + `chrome_state=idle`，不是故障。
+- 方案详见 [`docs/项目迁移解决方案/爬虫Chrome按需启动与空闲回收方案_20261125_160812.md`](docs/项目迁移解决方案/爬虫Chrome按需启动与空闲回收方案_20261125_160812.md)。
 
 ## 3. 代码结构速查
 

@@ -208,6 +208,7 @@ func loadFromBytes(data []byte) (*LsmTokensServerConfig, error) {
 	cfg.SpiderChromeUserDataDir = raw.SpiderChromeUserDataDir
 	cfg.SpiderCDPHealthCheckSec = raw.SpiderCDPHealthCheckSec
 	cfg.SpiderCDPStartTimeoutSec = raw.SpiderCDPStartTimeoutSec
+	cfg.SpiderIdleShutdownSec = raw.SpiderIdleShutdownSec
 	cfg.SpiderHandlerTimeoutSec = raw.SpiderHandlerTimeoutSec
 	cfg.SpiderMaxConcurrency = raw.SpiderMaxConcurrency
 	cfg.SpiderChromeCustomArgs = raw.SpiderChromeCustomArgs

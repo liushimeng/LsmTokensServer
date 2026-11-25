@@ -838,6 +838,35 @@ func actionRestartBrowser(session *SpiderSession, action *InteractiveAction, req
 		return nil, fmt.Errorf("restart_browser failed: spider engine not running and rootCtx is healthy")
 	}
 
+	// v2.0.81 懒启动：Chrome 未启动（尚无爬虫任务 / 空闲回收后）时，restart_browser 等价于
+	// 按需启动 —— 直接拉起即可，无需再走「杀进程 + 重启」；否则会先 kill 一个并不存在的进程，
+	// 且 rootCtx 可能已随空闲回收被取消而被误判为 cascade、走进 forced 旁路。
+	if !engine.chromeLaunched() {
+		if err := engine.ensureBrowser(); err != nil {
+			newSessionID := generateSessionID()
+			return &SpiderWebDataResponse{
+				SessionID: newSessionID,
+				URL:       "",
+				Title:     "Chrome restart failed",
+				Content:   fmt.Sprintf("restart_browser failed: %v. New session_id issued (%s); Agent can retry navigate on a fresh session.", err, newSessionID),
+				CrawlTime: time.Now().UTC(),
+				HasMore:   true,
+				Warnings: []string{
+					fmt.Sprintf("restart_browser failed: %v — try again or switch to API-direct approach", err),
+				},
+			}, fmt.Errorf("restart_browser failed: %w", err)
+		}
+		newSessionID := generateSessionID()
+		return &SpiderWebDataResponse{
+			SessionID: newSessionID,
+			URL:       "",
+			Title:     "Chrome started",
+			Content:   "Chrome was not running (started on demand). Use the new session_id (" + newSessionID + ") for subsequent actions.",
+			CrawlTime: time.Now().UTC(),
+			HasMore:   true,
+		}, nil
+	}
+
 	// v2.0.19: 收紧到 15s 上限（问题分析报告_20260630_112635 §4.4 实测 60s+）
 	timeout := resolveRequestTimeout(req)
 	if timeout <= 0 {
