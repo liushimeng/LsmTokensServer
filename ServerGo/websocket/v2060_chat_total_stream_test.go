@@ -122,10 +122,11 @@ func TestChatStatsAggregator_AddRowAndSnapshots(t *testing.T) {
 		t.Errorf("url_pattern_stats[/v1/messages]=%d, 期望 2（query 剥离）", p.URLPatternStats["/v1/messages"])
 	}
 
-	// trend_chart：DailyStat 补齐天槽位
+	// trend_chart：DailyStat 补齐天槽位。滚动窗口「近 7 天」跨 8 个自然日，
+	// 20261126 起从窗口起点所在日补槽（未扫描时按 now − span 推算起点）
 	trend := agg.snapshotTrend()
-	if len(trend) != 7 {
-		t.Errorf("trend 长度=%d, 期望 7（补齐 7 天槽位）", len(trend))
+	if len(trend) != 8 {
+		t.Errorf("trend 长度=%d, 期望 8（窗口起点所在日 + 7 天槽位）", len(trend))
 	}
 
 	// time_stats：小时桶（days<=7）

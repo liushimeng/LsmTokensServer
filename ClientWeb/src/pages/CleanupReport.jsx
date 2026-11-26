@@ -6,10 +6,22 @@ import PageHeader from '../components/PageHeader'
 import { usePersistedSpan } from '../shared/useListMemory'
 import { useI18n } from '../i18n'
 import { aggregateTables, spanDaysBetween, retentionJudgment, buildSubTableShares } from './cleanup-report/coverageStats'
+import { buildDaySpanLevels, CLEANUP_REPORT_SPAN_DAYS } from '../shared/timeSpan'
+
+// 清理报告页专用档位（见 shared/timeSpan.js CLEANUP_REPORT_SPAN_DAYS 说明）
+const REPORT_LEVELS = buildDaySpanLevels(CLEANUP_REPORT_SPAN_DAYS)
+// 服务端 failed 报告 error_msg 的重试标记（models.scanAndDeleteExpired 重试耗尽文案，
+// Go 端中文字面量，不随界面语言变化）。前端据此显示「⏳ 自动重试中」。
+// 旧实现用 t('cleanup.autoRetrying')（整句提示文案）做子串匹配，永远匹配不上。
+const CLEANUP_RETRY_MARKER = '下次运行自动继续'
 
 // 过期数据清理报告：CleanupReportInterface（POST JSON）
 // action: list {page,page_size,days} / state / tables [table=精确计数]
 // 20260826：时间跨度为动态档位（1 小时 ~ transactionRetentionDays+1 天，统一 span 编码）
+// 20261126 阶段DI：时间跨度改为本页专用的固定档位（CLEANUP_REPORT_SPAN_DAYS，天粒度）。
+//   清理报告表不受 transactionRetentionDays 清理（历史长期保留），档位上限不应随交易明细
+//   保留期收缩 —— 保留期 8 天时沿用动态档位只能看最近 9 天，更早的清理记录在页面上无法查询。
+//   同时页头/状态列展示调度器的「续跑」状态（state.catching_up / next_run_reason）。
 // 阶段CR：KPI 卡「数据保留配置 / 数据清理覆盖」重设计去重 + 新增「清理任务统计」模块
 // （stats/sub_table_stats：TAgentHttpTransactionCleanupReport 项统计，参考模型显示占比条）
 
@@ -39,24 +51,30 @@ function fmtTime(v) {
 export default function CleanupReport() {
   const { t } = useI18n()
 
-  function statusTag(status, errMsg) {
+  // resuming：调度器已排定 partial 续跑（state.catching_up && next_run_reason === 'partial_resume'）
+  function statusTag(status, errMsg, resuming) {
     const s = String(status || 'unknown')
+    const hintStyle = { marginLeft: 4, fontSize: 12, color: '#6b7280' }
     if (s === 'success') return <span style={{ background: '#d1fae5', color: '#065f46', padding: '3px 9px', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>{t('common.success')}</span>
     if (s === 'partial') return (
-      <span style={{ background: '#fef3c7', color: '#92400e', padding: '3px 9px', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>{t('cleanup.partial')}</span>
+      <span>
+        <span style={{ background: '#fef3c7', color: '#92400e', padding: '3px 9px', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>{t('cleanup.partial')}</span>
+        {resuming ? <span style={hintStyle}>{t('cleanup.resuming')}</span> : null}
+      </span>
     )
     if (s === 'failed') return (
       <span>
         <span style={{ background: '#fee2e2', color: '#991b1b', padding: '3px 9px', borderRadius: 6, fontSize: 11, fontWeight: 700 }}>{t('cleanup.failed')}</span>
-        {String(errMsg || '').indexOf(t('cleanup.autoRetrying')) >= 0 ? <span style={{ marginLeft: 4, fontSize: 12, color: '#6b7280' }}>{t('cleanup.autoRetrying')}</span> : null}
+        {String(errMsg || '').indexOf(CLEANUP_RETRY_MARKER) >= 0 ? <span style={hintStyle}>{t('cleanup.autoRetrying')}</span> : null}
       </span>
     )
     return <span>{s}</span>
   }
 
   // 阶段CS：时间跨度记忆统一走 usePersistedSpan（角色隔离 key；兼容迁移旧 key lsm:cleanupReport:days:v1）
+  // 20261126：传入本页固定档位（不随交易明细保留期收缩）；默认 30 天
   const isAdmin = __APP_ROLE__ === 'manager'
-  const { days, setDays, levels, levelsLoading } = usePersistedSpan('cleanup_report', isAdmin, 30, 'lsm:cleanupReport:days:v1')
+  const { days, setDays, levels, levelsLoading } = usePersistedSpan('cleanup_report', isAdmin, 30, 'lsm:cleanupReport:days:v1', REPORT_LEVELS)
   const [page, setPage] = useState(1)
   const [reports, setReports] = useState([])
   const [total, setTotal] = useState(0)
@@ -129,6 +147,12 @@ export default function CleanupReport() {
   const keptSpan = spanDaysBetween(kept.earliest, kept.latest)
   const retDays = state && typeof state.retention_days === 'number' ? state.retention_days : 0
   const judgment = retentionJudgment(keptSpan, retDays)
+  // 调度器状态（20261126）：catching_up=仍有分表存在过期行未清理完；
+  // next_run_reason=partial_resume 表示已排定续跑、failed_rerun 表示已排定失败重跑
+  const catchingUp = !!(state && state.catching_up)
+  const resumePending = catchingUp && !!state && state.next_run_reason === 'partial_resume'
+  const retryPending = !!state && state.next_run_reason === 'failed_rerun'
+  const resumeRunNo = resumePending ? (Number(state.resume_runs) || 0) + 1 : 0
   const judgmentColors = { on: '#059669', warn: '#d97706', off: '#dc2626', muted: '#94a3b8' }
   const rowShares = buildSubTableShares(subStats, 'deleted_rows')
   const tokenShares = buildSubTableShares(subStats, 'deleted_tokens_all')
@@ -165,7 +189,7 @@ export default function CleanupReport() {
     { key: 'cutoff_time', title: t('cleanup.cutoffTime'), render: fmtTime },
     { key: 'status', title: t('cleanup.status'), render: (v, r) => (
       <span>
-        {statusTag(v, r.error_msg)}
+        {statusTag(v, r.error_msg, resumePending)}
         {r.error_msg ? <div style={{ fontSize: 11, marginTop: 4, color: '#b91c1c' }}>{r.error_msg}</div> : null}
       </span>
     ) },
@@ -186,7 +210,8 @@ export default function CleanupReport() {
       />
       <div className="toolbar">
         <span>{t('cleanup.timeRange')}</span>
-        <TimeRangeSelector span={days ?? 30} onChange={(v) => { setDays(v); setPage(1) }} levels={levels} loading={levelsLoading} />
+        <TimeRangeSelector span={days ?? 30} onChange={(v) => { setDays(v); setPage(1) }} levels={levels} loading={levelsLoading} plainMaxLabel />
+        <span style={{ color: 'var(--muted)', fontSize: 12 }}>{t('cleanup.reportSpanHint')}</span>
         <span style={{ color: 'var(--muted)', fontSize: 12 }}>{t('common.refresh')}: {t('cleanup.refreshHint')}</span>
         {state ? (
           <span>
@@ -216,8 +241,14 @@ export default function CleanupReport() {
               </div>
               <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.8, color: '#64748b' }}>
                 <div>
-                  {state && state.next_run_at ? t('cleanup.scheduleNext', { time: fmtTime(state.next_run_at) }) : t('cleanup.scheduleDisabled')}
+                  {!(state && state.next_run_at) ? t('cleanup.scheduleDisabled')
+                    : resumePending ? t('cleanup.scheduleResume', { time: fmtTime(state.next_run_at), n: resumeRunNo })
+                      : retryPending ? t('cleanup.scheduleRetry', { time: fmtTime(state.next_run_at) })
+                        : t('cleanup.scheduleNext', { time: fmtTime(state.next_run_at) })}
                 </div>
+                {catchingUp && !resumePending ? (
+                  <div style={{ color: '#b45309' }}>{t('cleanup.backlogWaiting', { time: state.next_run_at ? fmtTime(state.next_run_at) : '-' })}</div>
+                ) : null}
                 <div>
                   {t('cleanup.currentKeptLabel')}<b>{fmt(kept.rows)}</b> {t('cleanup.rows')}
                 </div>

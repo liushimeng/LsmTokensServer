@@ -181,7 +181,7 @@ export default function ChatAnalysis({ route }) {
       <PageHeader icon="💬" title={t('chatAnalysis.title')}
         breadcrumb={[t('nav.analysis'), t('nav.chatAnalysis')]}
         info={[
-          <span key="total">{t('chatAnalysis.totalCount', { count: data?.total_count ?? 0 }) || `共 ${data?.total_count ?? 0} 条`}</span>,
+          <span key="total">{t('chatAnalysis.totalCount', { count: data?.total ?? 0 }) || `共 ${data?.total ?? 0} 条`}</span>,
           <span key="range">{spanRangeText(t, days, 'chatAnalysis.daysRange')}</span>,
         ]}
         actions={<button className="btn" onClick={() => doQuery()}>{t('common.refresh')}</button>}

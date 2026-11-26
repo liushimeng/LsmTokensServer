@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { post } from '../shared/api'
 import { retryGet } from '../shared/retry'
 import { isAdminRole } from '../shared/auth'
@@ -24,8 +24,8 @@ const DEFAULT_PAGE_SIZE = 50
 
 // 智能路由管理（管理端）：AIRouteManageInterface（POST JSON {action:...}）
 // action: list / list_models / list_endpoints / add / update / delete / batch_delete / batch_update / batch_stats
-// 用户端（29001）：UserAIRouteInterface（action: list / list_endpoints / count_record_by_protocol / update），
-// 仅限本人路由的受限编辑，无新增/删除/批量。
+// 用户端（29001）：UserAIRouteInterface（action: list / list_endpoints / count_record_by_protocol /
+// batch_count_record_by_protocol / update），仅限本人路由的受限编辑，无新增/删除/批量。
 
 const protocolName = (t) => (parseInt(t, 10) === 1 ? 'Anthropic' : 'OpenAI')
 const protocolSlug = (t) => (parseInt(t, 10) === 1 ? 'anthropic' : 'openai')
@@ -63,6 +63,8 @@ export default function AIRouteManage() {
   // 阶段CS：时间跨度记忆（localStorage `lsm:airoute:span:{role}`，角色隔离；F5 刷新不丢档位，span 负值=小时）
   const { days, setDays, levels, levelsLoading } = usePersistedSpan('airoute', isAdmin, 3)
   const [stats, setStats] = useState({}) // route_id -> {anthropic_count, openai_count}
+  const [statsError, setStatsError] = useState('') // 时间跨度统计查询失败提示（20261126：不再静默吞错）
+  const statsSeqRef = useRef(0) // 统计请求序号：快速连续切换档位时丢弃过期响应
   const [batchEditOpen, setBatchEditOpen] = useState(false) // 批量编辑路由弹窗（追加/删除源站）
   // v2.0.x：批量编辑弹窗仅管理端使用。动态 import 经 __APP_ROLE__ === 'manager' 常量门控，
   // 静态替换后用户端 dist-user 中应无 BatchEditModal 代码（构建后 grep 复验）。
@@ -135,7 +137,8 @@ export default function AIRouteManage() {
   // 时间跨度统计：管理端 batch_stats 批量聚合；用户端 count_record_by_protocol 按模型逐条
   useEffect(() => {
     if (days === null) return // 等待动态档位加载
-    if (!routes.length) { setStats({}); return }
+    if (!routes.length) { setStats({}); setStatsError(''); return }
+    const seq = ++statsSeqRef.current
     if (isAdmin) {
       const items = routes
         .filter((r) => r.user_name && r.model_name)
@@ -150,24 +153,26 @@ export default function AIRouteManage() {
       retryGet('AIRouteManageInterface',
         { method: 'POST', body: { action: 'batch_stats', batch_items: items } },
         { maxRetries: 2, baseMs: 1000, factor: 2 })
-        .then((d) => setStats((d && d.data) || {}))
-        .catch(() => setStats({}))
+        .then((d) => { if (seq === statsSeqRef.current) { setStats((d && d.data) || {}); setStatsError('') } })
+        .catch((e) => { if (seq === statsSeqRef.current) { setStats({}); setStatsError((e && e.message) || String(e)) } })
     } else {
-      // 用户端按 (model_name, days) 查询，同模型两条路由共享同一条统计
-      const seen = new Set()
-      routes.forEach((r) => {
-        if (!r.model_name || seen.has(r.model_name)) return
-        seen.add(r.model_name)
-        // 阶段BZ：用户端每条也走 retryGet，避免 5s 超时风暴。
-        retryGet('UserAIRouteInterface',
-          { method: 'POST', body: { action: 'count_record_by_protocol', model_name: r.model_name, days } },
-          { maxRetries: 2, baseMs: 800, factor: 2 })
-          .then((d) => {
-            const s = (d && d.data) || {}
-            setStats((prev) => ({ ...prev, [r.id]: { anthropic_count: s.anthropic || 0, openai_count: s.openai || 0 } }))
-          })
-          .catch(() => {})
-      })
+      // 阶段DI（20261126）：用户端改为一次批量请求（服务端按 JWT 用户枚举本人全部路由）。
+      // 旧实现每个模型一个 count_record_by_protocol：20 个模型 = 20 请求 / 次档位切换，
+      // 而用户端限流 100 次/分钟/IP —— 连续切换几次时间档位即被 429 拦截且被静默吞掉，
+      // 表格里的统计停留在旧档位、表头却已显示新档位。
+      const toCounts = (it) => ({ anthropic_count: (it && it.anthropic) || 0, openai_count: (it && it.openai) || 0 })
+      retryGet('UserAIRouteInterface',
+        { method: 'POST', body: { action: 'batch_count_record_by_protocol', days } },
+        { maxRetries: 2, baseMs: 800, factor: 2 })
+        .then((d) => {
+          if (seq !== statsSeqRef.current) return
+          const s = (d && d.stats) || {}
+          const next = {}
+          routes.forEach((r) => { if (s[String(r.id)]) next[r.id] = toCounts(s[String(r.id)]) })
+          setStats(next)
+          setStatsError('')
+        })
+        .catch((e) => { if (seq === statsSeqRef.current) { setStats({}); setStatsError((e && e.message) || String(e)) } })
     }
   }, [routes, days, isAdmin])
 
@@ -540,6 +545,9 @@ export default function AIRouteManage() {
         </div>
       ) : null}
       {error ? <div className="alert alert-error">{error}</div> : null}
+      {/* 20261126：时间跨度统计查询失败不再静默吞掉（否则表格显示「-」或停留在旧档位，
+          与表头档位不一致而被误读为「真的 0 条」）。 */}
+      {statsError ? <div className="alert alert-error">{t('aiRouteManage.statsLoadFailed', { error: statsError })}</div> : null}
       <div className="card">
         {/* 阶段BZ：首屏未加载完显示骨架屏；加载失败时显示 EmptyState + 重试按钮，
             避免「请求超时，服务可能正在重启」无限 reload 死循环。 */}

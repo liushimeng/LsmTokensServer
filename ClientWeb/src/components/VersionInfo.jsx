@@ -21,7 +21,10 @@ export default function VersionInfo({ timesHidden, onToggleTimes }) {
   // 版本/编译时间为进程常量，挂载时拉取一次即可，不轮询
   useEffect(() => {
     let alive = true
-    get('/AppVersionInterface')
+    // 注意：不能写成 '/AppVersionInterface' —— baseUrl() 已含前导斜杠，拼出的
+    // '//AppVersionInterface' 会被浏览器当成协议相对 URL（主机名 = AppVersionInterface），
+    // 请求必然失败并静默降级，后端版本 / 编译时间永远显示不出来（20261126 修正）
+    get('AppVersionInterface')
       .then((d) => { if (alive && d) setBackend(d) })
       .catch(() => { /* 离线/服务重启：降级为仅前端信息 */ })
     return () => { alive = false }

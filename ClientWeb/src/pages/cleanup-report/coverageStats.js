@@ -46,6 +46,18 @@ export function spanDaysBetween(earliest, latest) {
   return Math.max(1, Math.round((b.getTime() - a.getTime()) / 86400000))
 }
 
+// retentionBacklogToleranceDays 「轻度积压」相对保留期的容忍天数（超出即判「清理异常」）。
+//
+// 历史实现固定 +7 天，是按 60 天保留期设计的（+7 天 ≈ 12%）。保留期收紧到 8 天后
+// +7 天意味着数据存到 15 天（接近翻倍）仍只显示「轻度积压」，判定失去预警意义
+// （20261126 生产实证：配置 8 天、实际 14.3 天、25455 行过期未删）。故随保留期缩放：
+//   - 保留期 ≥ 14 天：仍是 +7 天（历史行为不变）
+//   - 保留期很短：+ceil(ret/2) 天，下限 2 天、上限 7 天
+//     ret=8 → +4（>12 天异常）；ret=3 → +2（>5 天异常）；ret=1 → +2（>3 天异常）
+export function retentionBacklogToleranceDays(retDays) {
+  return Math.min(7, Math.max(2, Math.ceil((Number(retDays) || 0) / 2)))
+}
+
 // retentionJudgment 现存数据跨度是否符合保留配置。
 // 入参 spanDays：现存跨度天数；retDays：配置保留天数（<=0 视为禁用清理）。
 // 返回 { key, tone }：key 为 i18n 文案键，tone: on=正常 / warn=轻度积压 /
@@ -53,7 +65,7 @@ export function spanDaysBetween(earliest, latest) {
 export function retentionJudgment(spanDays, retDays) {
   if (!(retDays > 0)) return { key: 'cleanup.judgmentDisabled', tone: 'muted' }
   if (!(spanDays > 0)) return { key: 'cleanup.judgmentNoData', tone: 'muted' }
-  if (spanDays > retDays + 7) return { key: 'cleanup.coverageAbnormal', tone: 'off' }
+  if (spanDays > retDays + retentionBacklogToleranceDays(retDays)) return { key: 'cleanup.coverageAbnormal', tone: 'off' }
   if (spanDays > retDays + 1) return { key: 'cleanup.coverageBacklog', tone: 'warn' }
   return { key: 'cleanup.coverageNormal', tone: 'on' }
 }

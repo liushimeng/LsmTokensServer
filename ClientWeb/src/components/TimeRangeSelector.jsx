@@ -10,12 +10,14 @@
 //   <TimeRangeSelector span={span} onChange={setSpan} levels={levels} loading={loading} />
 //
 // value 语义为统一 span 编码：0 无限制（新 UI 不再提供）；>0 最近 N 天；<0 最近 |N| 小时。
+// plainMaxLabel=true 时末档也用「最近 N 天」普通文案（动态档位末档默认带「全部保留期」后缀；
+// 数据长期保留的页面不应显示该后缀）。
 import { useI18n } from '../i18n'
 import { spanLabel } from '../shared/timeSpan'
 
 export default function TimeRangeSelector(props) {
   const { t } = useI18n()
-  const { span, onChange, levels, loading, disabled, style } = props
+  const { span, onChange, levels, loading, disabled, style, plainMaxLabel } = props
 
   return (
     <select
@@ -26,7 +28,7 @@ export default function TimeRangeSelector(props) {
       title={loading ? t('timeRange.loadingConfig') : undefined}
     >
       {levels.map((l) => {
-        const lab = spanLabel(l.span, levels.length ? levels[levels.length - 1].hours : 0)
+        const lab = spanLabel(l.span, plainMaxLabel ? 0 : (levels.length ? levels[levels.length - 1].hours : 0))
         return (
           <option key={l.span} value={l.span}>{t(lab.key, lab.vars)}</option>
         )

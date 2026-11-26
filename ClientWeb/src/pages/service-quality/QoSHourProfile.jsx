@@ -16,7 +16,7 @@
 import { useMemo, useState } from 'react'
 import ResponsiveSvgChart from '../../components/ResponsiveSvgChart'
 import {
-  TIME_BANDS, HOUR_PROFILE_METRICS, hourProfileMetricOf, bandOfHour,
+  TIME_BANDS, HOUR_PROFILE_METRICS, hourProfileMetricOf, bandKeyOfHour,
   fmtHour, fmtNum1, fmtMetric, STATUS_COLORS, CONGESTION_TIERS, tierOfCongestion,
   windowProfile, windowPeakValley, statWindowLabelKey,
 } from './constants'
@@ -206,6 +206,7 @@ export default function QoSHourProfile({ report, models, win = '7d', t }) {
 function MiniProfile({ model, win, metric, t }) {
   const profile = windowProfile(model, win)
   const pv = windowPeakValley(model, win)
+  const bandKey = bandKeyOfHour(pv.peak_hour)
   const vals = profile.map((p) => {
     const v = Number(p[metric.field])
     return isFinite(v) ? v : 0
@@ -274,8 +275,15 @@ function MiniProfile({ model, win, metric, t }) {
         ) : null))}
       </svg>
       <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
-        {t('serviceQuality.profile.bandOfPeak', { band: t(`serviceQuality.band.${bandOfHour(pv.peak_hour)}`) })}
-        {' · '}
+        {/* 窗口内无样本时后端不返回 peak_valley（pv 为 {}）⇒ peak_hour 为 undefined，
+            动态键会退化成 "serviceQuality.band." 并原样渲染出来。
+            与 QoSCards/QoSWindowStats/QoSForecast 一致：无峰时整段不渲染。 */}
+        {bandKey ? (
+          <>
+            {t('serviceQuality.profile.bandOfPeak', { band: t(`serviceQuality.band.${bandKey}`) })}
+            {' · '}
+          </>
+        ) : null}
         {t('serviceQuality.profile.peakCalls', { v: fmtNum1(pv.peak_calls_per_day) })}
       </div>
     </div>

@@ -1127,12 +1127,12 @@ func GetTimeRangeStats(userName, modelName string, subTableNum int, days int) ([
 			stats = append(stats, TimeRangeStat{Date: key, Count: bucketCounts[key]})
 		}
 	} else {
-		dayCount := (spanHours + 23) / 24
-		if dayCount < 1 {
-			dayCount = 1
+		// 天桶：从窗口起点所在日补槽（至少当天 1 桶）
+		dayKeys, ok := SpanDayKeys(now, span)
+		if !ok {
+			dayKeys = DayKeysFrom(now, now)
 		}
-		for i := dayCount - 1; i >= 0; i-- {
-			key := now.AddDate(0, 0, -i).Format(goFmt)
+		for _, key := range dayKeys {
 			stats = append(stats, TimeRangeStat{Date: key, Count: bucketCounts[key]})
 		}
 	}
@@ -1518,6 +1518,49 @@ func SpanHours(span int) int {
 	return 0
 }
 
+// SpanDayKeys 返回滚动窗口 span 在 now 时刻覆盖的「日期槽位」键（升序，末位为今天），
+// 供按天展示的统计序列补空槽使用。span == 0（无限制）时返回 (nil, false)，
+// 由调用方沿用各自的历史缺省窗口。
+//
+// 20261126 阶段DI 修正：窗口起点 cutoff = now − N×24h（或 N 小时）通常落在某个自然日
+// 中间，该日只有部分数据落在窗口内。数据过滤按 cutoff 生效（这些行计入总数），因此
+// 按天展示的序列也必须从起点所在日开始补槽。旧实现固定「今天向前 ceil(N) 天」：
+//   - 「近 9 天」：窗口跨 10 个自然日，趋势 / Token 表只有 9 行
+//   - 「近 12 小时」在 09:00 查询：窗口从昨天 21:00 起，趋势表只有今天 1 行
+//
+// 起点所在日的数据「计入 KPI 总数却不进序列」—— 表格各行之和 < 总数。
+// 保留期收紧到 8 天后档位里有一半是小时档，跨零点的小时窗口让该问题暴露面显著扩大。
+//
+// 与 SpanCutoffTime / applyStatsSpanWhere 同口径（ClampStatsSpan → 小时数 → now 减去），
+// 保证「槽位覆盖范围」恰好等于「数据过滤范围」所在的日期。
+func SpanDayKeys(now time.Time, span int) ([]string, bool) {
+	if span == 0 {
+		return nil, false
+	}
+	hours := SpanHours(span)
+	if hours <= 0 {
+		return nil, false
+	}
+	return DayKeysFrom(now, now.Add(-time.Duration(hours)*time.Hour)), true
+}
+
+// DayKeysFrom 返回 [start 所在日, now 所在日] 的日期键（升序，"2006-01-02"），
+// 至少 1 个（start 晚于 now 时只有今天）。start 只取日期部分，时分秒忽略。
+func DayKeysFrom(now, start time.Time) []string {
+	loc := now.Location()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	s := start.In(loc)
+	first := time.Date(s.Year(), s.Month(), s.Day(), 0, 0, 0, 0, loc)
+	if first.After(today) {
+		first = today
+	}
+	keys := make([]string, 0, 16)
+	for d := first; !d.After(today); d = d.AddDate(0, 0, 1) {
+		keys = append(keys, d.Format("2006-01-02"))
+	}
+	return keys
+}
+
 // v2.0.40：时间跨度统一编码为单个 int（span）。
 //   - span == 0：无限制（不加时间过滤）
 //   - span  > 0：最近 span 天（上限 365）
@@ -1686,14 +1729,13 @@ func GetDailyStatsAll(subTableNum int, days int) ([]DailyStat, error) {
 
 	results := make([]DailyStat, 0, len(acc))
 	if days != 0 {
-		// 小时窗口按覆盖天数补槽（至少当天 1 桶，语义为「今天至今」）
-		dayCount := (SpanHours(days) + 23) / 24
-		if dayCount < 1 {
-			dayCount = 1
-		}
+		// 按天补槽：从窗口起点所在日到今天（小时窗口跨零点时为 2 天）
 		now := time.Now()
-		for i := dayCount - 1; i >= 0; i-- {
-			date := now.AddDate(0, 0, -i).Format("2006-01-02")
+		dayKeys, ok := SpanDayKeys(now, days)
+		if !ok {
+			dayKeys = DayKeysFrom(now, now)
+		}
+		for _, date := range dayKeys {
 			if stat, ok := acc[date]; ok {
 				results = append(results, *stat)
 			} else {
@@ -2958,14 +3000,8 @@ func GetHourlyTrendByUser(userName string, modelNames []string, subTableNum int,
 
 	// 去重 modelNames：同一用户多次出现同一个 model 只扫一次
 	seen := make(map[string]struct{})
-	// scanShardPaged 的 cutoff 用「天」为单位
-	daysForFilter := hours / 24
-	if hours%24 != 0 {
-		daysForFilter++
-	}
-	if daysForFilter < 1 {
-		daysForFilter = 1
-	}
+	// 按精确小时窗口过滤（负值 span = 最近 hours 小时，见 hourlyTrendFilterSpan）
+	daysForFilter := hourlyTrendFilterSpan(hours)
 
 	for _, modelName := range modelNames {
 		modelName = strings.TrimSpace(modelName)
@@ -3067,10 +3103,9 @@ func GetHourlyTrendByUserModel(userName string, modelName string, subTableNum in
 	}
 
 	buckets := make(map[string]*hourlyTrendBucket)
-	daysForFilter := hours/24 + 1
-	if daysForFilter < 1 {
-		daysForFilter = 1
-	}
+	// 按精确小时窗口过滤（负值 span = 最近 hours 小时，见 hourlyTrendFilterSpan；
+	// 旧实现为 hours/24 + 1 天，比图表窗口宽出最多一整天）
+	daysForFilter := hourlyTrendFilterSpan(hours)
 
 	// 20260923：scoped 查询必须追加 user_name + model_name 过滤，
 	// 旧实现整表扫描把分表内其他用户/模型数据全部计入单用户单模型趋势。

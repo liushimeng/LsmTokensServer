@@ -59,11 +59,12 @@ import QoSForecast from './QoSForecast'
 import QoSHourProfile from './QoSHourProfile'
 import QoSBandMatrix from './QoSBandMatrix'
 import QoSWindowStats from './QoSWindowStats'
+import { fetchTimeSpanConfig } from '../../shared/timeSpan'
 import { qosPrefKey, loadQosPref, saveQosPref } from './prefs'
 import {
   STATUS_COLORS, METRICS, MIN_COEFFICIENT_SAMPLES, WINDOWS, STAT_WINDOWS,
   fmtMs, fmtNum, fmtPct, fmtAgo, fmtHour, windowStats, windowSeries, windowPeakValley,
-  statWindowLabelKey, trendWindowLabelKey,
+  statWindowLabelKey, trendWindowLabelKey, retentionLimitedWindows,
 } from './constants'
 
 // ---- 状态记忆（v2.0.88 阶段DC）----
@@ -96,6 +97,9 @@ export default function ServiceQuality() {
   const [metricKey, setMetricKey] = useState(() => loadQosPref(PREF_KEYS.trendMetric, METRIC_KEYS, 'avg'))
   const [periodTableOpen, setPeriodTableOpen] = useState(() => loadQosPref(PREF_KEYS.periodTableOpen, null, false) === true)
   const [selectedModel, setSelectedModel] = useState(null) // 状态卡/热力图点击选中（仅高亮联动，不做过滤）
+  // 20261126：交易明细保留期（/TimeSpanConfigInterface，模块级 60s 缓存）。保留期短于某个固定窗口时
+  // 在筛选行下方提示「该窗口只有尾部有数据」，避免把 8 天数据当成完整月份解读。
+  const [retentionDays, setRetentionDays] = useState(0)
   const [trendSel, setTrendSel] = useState(() => new Set()) // 折线图选中模型
 
   // 筛选状态写盘（低频操作，直接写，无需 debounce）
@@ -126,6 +130,12 @@ export default function ServiceQuality() {
   }, [])
 
   useEffect(() => { load(false) }, [load])
+
+  useEffect(() => {
+    let alive = true
+    fetchTimeSpanConfig().then((c) => { if (alive) setRetentionDays((c && Number(c.retentionDays)) || 0) })
+    return () => { alive = false }
+  }, [])
 
   const models = useMemo(() => (report && Array.isArray(report.models) ? report.models : []), [report])
   const allNames = useMemo(() => models.map((m) => m.dst_model_name), [models])
@@ -176,6 +186,9 @@ export default function ServiceQuality() {
     }
     return n
   }, [models, win])
+
+  // 受保留期影响的固定窗口（近 1 小时 / 1 天 / 1 周 / 1 月）
+  const limitedWindows = useMemo(() => retentionLimitedWindows(retentionDays, WINDOWS.map((w) => w.key)), [retentionDays])
 
   const updatedAt = report && report.generated_at_ms ? new Date(report.generated_at_ms) : null
   const updatedAtText = updatedAt
@@ -257,6 +270,16 @@ export default function ServiceQuality() {
               </span>
             </div>
           </div>
+
+          {/* 保留期提示（20261126）：固定窗口长于交易明细保留期时，该窗口只有尾部有数据 */}
+          {limitedWindows.length ? (
+            <div style={{ margin: '-6px 0 10px', fontSize: 11, color: '#b45309' }}>
+              {t('serviceQuality.retentionLimited', {
+                days: retentionDays,
+                windows: limitedWindows.map((w) => t(trendWindowLabelKey(w))).join(' / '),
+              })}
+            </div>
+          ) : null}
 
           {/* KPI 概览（跟随统计窗口） */}
           <div className="card-grid kpi-grid">

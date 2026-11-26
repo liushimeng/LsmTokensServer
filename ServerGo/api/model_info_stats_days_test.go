@@ -184,8 +184,10 @@ func TestGetDailyStatsAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDailyStatsAll failed: %v", err)
 	}
-	if len(stats) != 5 {
-		t.Fatalf("modelsdb.GetDailyStatsAll(days=5) len = %d, want 5", len(stats))
+	// 滚动窗口「近 5 天」的起点落在 5 天前的同一时刻，跨 6 个自然日；
+	// 20261126 起从窗口起点所在日补槽（起点所在日的数据计入总数，也必须进序列）
+	if len(stats) != 6 {
+		t.Fatalf("modelsdb.GetDailyStatsAll(days=5) len = %d, want 6（窗口起点所在日 + 5 天）", len(stats))
 	}
 
 	// 最后一天（今天）应有 2 调用 400 total tokens

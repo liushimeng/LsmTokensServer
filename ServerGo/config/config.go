@@ -299,7 +299,7 @@ type rawLsmTokensServerConfig struct {
 	OpenClawSystemPrompt       string `json:"openClawSystemPrompt,omitempty"`       // 系统提示词（默认 "user"）
 	OpenClawUserPromptTemplate string `json:"openClawUserPromptTemplate,omitempty"` // 用户提示词模板（含 XXXXXXXXX 占位符）
 	Security                   SecurityConfig `json:"security,omitempty"`
-	// v2.0.47: 过期数据保留天数（向后兼容：旧配置无该字段时为 0，由 validateAndFixConfig 修复为默认 60）
+	// v2.0.47: 过期数据保留天数（向后兼容：旧配置无该字段时，由 LoadConfig 直接启用默认值 DEFAULT_TRANSACTION_RETENTION_DAYS）
 	TransactionRetentionDays int `json:"transactionRetentionDays,omitempty"`
 	// v2.0.76 阶段BD: Agent 合成 Session 空闲超时（分钟）；旧配置缺失时由 validateAndFixConfig 修复为默认 15
 	AgentSessionIdleTimeoutMinutes int `json:"agentSessionIdleTimeoutMinutes,omitempty"`
@@ -934,7 +934,8 @@ func LoadConfig(path string) (*LsmTokensServerConfig, error) {
 		cfg.Security = raw.Security
 		// v2.0.47: 过期数据保留天数从 raw 读取
 		// 语义：raw.TransactionRetentionDays < 0 → 非法值由 validateAndFixConfig 修复；
-		//      raw.TransactionRetentionDays == 0 → 旧配置缺失字段，强制启用默认 8 天；
+		//      raw.TransactionRetentionDays == 0 → 用户显式禁用清理（数据永久保留）；
+		//      字段缺失（见上方 rawBytesContainsField 分支）→ 强制启用默认 8 天；
 		//      raw.TransactionRetentionDays > 0 → 用户显式设置（保留原值，含 0=禁用的语义）
 		// 实现：通过与 getDefaultConfig() 默认值对比判断"是否显式设置"。
 		defaults := getDefaultConfig()

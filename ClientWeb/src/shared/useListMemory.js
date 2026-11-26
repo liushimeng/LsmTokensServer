@@ -12,10 +12,15 @@ import { roleSuffix, loadListMemory, saveListMemory, resolveSpanTarget, readLega
  * @param {boolean} isAdmin 是否管理端（角色隔离 key）
  * @param {number} defaultSpan 无记忆时的默认天数（经 nearestSpan 就近吸附）
  * @param {string} [legacyKey] 旧版裸值 key（兼容迁移，如 lsm:cleanupReport:days:v1）
+ * @param {Array} [fixedLevels] 页面自有固定档位（不传则使用 /TimeSpanConfigInterface 动态档位）。
+ *        用于「数据不受 transactionRetentionDays 清理」的页面：例如清理报告页的报告历史
+ *        长期保留，档位上限不应随交易明细保留期收缩（20261126）
  * @returns {{days:number|null, setDays:Function, levels:Array, levelsLoading:boolean}}
  */
-export function usePersistedSpan(pageKey, isAdmin, defaultSpan = 3, legacyKey = null) {
-  const { levels, loading: levelsLoading } = useTimeSpanLevels()
+export function usePersistedSpan(pageKey, isAdmin, defaultSpan = 3, legacyKey = null, fixedLevels = null) {
+  const { levels: dynamicLevels, loading: dynamicLoading } = useTimeSpanLevels({ enabled: !fixedLevels })
+  const levels = fixedLevels || dynamicLevels
+  const levelsLoading = fixedLevels ? false : dynamicLoading
   const storageKey = `lsm:${pageKey}:span:${roleSuffix(isAdmin)}`
   const [days, setDaysState] = useState(null)
 

@@ -76,6 +76,10 @@ func userAIRouteInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 		// v2.0.44：用户端按协议拆分记录数接口，返回 {anthropic, openai, total}；
 		// 不接收 protocol_type 参数（用户端 JWT 已隐式校验，越权不可能）
 		handleUserAIRouteCountRecordByProtocol(w, claims, req.ModelName, req.Days)
+	case "batch_count_record_by_protocol":
+		// 20261126 阶段DI：按协议拆分记录数的批量版本（一次请求返回本人全部路由）。
+		// /AIRouteManage 用户端切换时间跨度时改走本 action，替代逐模型 N 次请求。
+		handleUserAIRouteBatchCountRecordByProtocol(w, claims, req.Days)
 	case "update":
 		handleUserAIRouteUpdate(w, claims, &req)
 	default:
@@ -305,6 +309,82 @@ func handleUserAIRouteCountRecordByProtocol(w http.ResponseWriter, claims *UserT
 			"openai":    open,
 			"total":     anth + open,
 		},
+	})
+}
+
+// handleUserAIRouteBatchCountRecordByProtocol 20261126 阶段DI：用户端按协议拆分记录数的批量版本。
+//
+// 背景（页面遍历实测 2026-11-26）：/AIRouteManage 用户端此前对每条路由（同模型去重）各发一次
+// count_record_by_protocol —— 20 个模型 = 20 个请求 / 次时间跨度切换（每个请求 2 条 COUNT SQL）。
+// 用户端 Web 限流为 100 次/分钟/IP（webserver.UserSecurityChain），连续切换几次时间档位后
+// 请求即被 429 拦截，而前端 .catch(() => {}) 静默吞错：表格里的统计停留在旧档位，
+// 表头的档位却已变成新的。
+//
+// 实现：复用管理员端 batch_stats 的 modelsdb.BatchGetRouteStatsByRouteIDs —— 按子表各 1 条
+// GROUP BY 聚合 SQL。路由集合由服务端按 JWT 用户从数据库枚举（与 list action 同源），
+// 不接收前端传入的 user/model，越权不可能。
+//
+// 响应：{success, message, stats: {"<route_id>": {anthropic, openai, total}}}。
+// 任一分表聚合失败 → success=false（前端据此提示，而不是把「查询失败」显示成「-」）。
+func handleUserAIRouteBatchCountRecordByProtocol(w http.ResponseWriter, claims *UserTokenClaims, days int) {
+	if claims == nil || claims.UserName == "" {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"message": "未登录",
+		})
+		return
+	}
+	userModels, err := modelsdb.GetUserModelsByUserID(claims.UserID)
+	if err != nil {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"message": "获取模型列表失败: " + err.Error(),
+		})
+		return
+	}
+
+	items := make([]modelsdb.RouteBatchStatItem, 0, len(userModels)*2)
+	for _, model := range userModels {
+		routes, err := modelsdb.GetAIRoutesByUserModelID(model.ID)
+		if err != nil {
+			continue
+		}
+		for _, route := range routes {
+			items = append(items, modelsdb.RouteBatchStatItem{
+				RouteID:  route.ID,
+				Protocol: route.ProtocolType,
+				Days:     days,
+				Key: modelsdb.RouteBatchStatKey{
+					UserName:     claims.UserName,
+					ModelName:    model.ModelName,
+					ProtocolType: route.ProtocolType,
+				},
+			})
+		}
+	}
+
+	statsMap, err := modelsdb.BatchGetRouteStatsByRouteIDs(items, config.G.DBMysqlSubTableNumber)
+	if err != nil {
+		logger.Printf("[UserAIRoute] batch_count_record_by_protocol failed: user=%s days=%d err=%v", claims.UserName, days, err)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"message": "查询失败: " + err.Error(),
+		})
+		return
+	}
+
+	stats := make(map[string]interface{}, len(statsMap))
+	for routeID, s := range statsMap {
+		stats[strconv.FormatUint(routeID, 10)] = map[string]interface{}{
+			"anthropic": s.AnthropicCount,
+			"openai":    s.OpenAICount,
+			"total":     s.Count,
+		}
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"message": "查询成功",
+		"stats":   stats,
 	})
 }
 

@@ -285,7 +285,7 @@ export OPENAI_API_KEY=<你的代理 API Key>
 |:----------:|:----------:|
 | ![Model Info](docs/screenshots/manager/M06-model-info-full.png) | ![Agent Info](docs/screenshots/manager/M07-agent-info-full.png) |
 
-> 🧹 **数据保留策略**：默认保留 15 天对话数据。Cleanup Report 页面可查看历史清理量、Token 回收量、子表容量监控。
+> 🧹 **数据保留策略**：默认保留 8 天交易明细数据（`transactionRetentionDays`，每日 03:30 自动清理；清理未完成时服务会自动续跑直至达到保留期）。Cleanup Report 页面可查看历史清理量、Token 回收量、子表容量监控。
 
 ---
 

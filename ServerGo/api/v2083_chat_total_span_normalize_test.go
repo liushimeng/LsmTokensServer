@@ -112,7 +112,8 @@ func TestChatAnalysisTotalFullHTTP_HourSpanNotCoerced(t *testing.T) {
 		t.Errorf("12 小时档位 tokens_summary.window_days=%d, want 1", wd)
 	}
 
-	// 天档位：9 天（保留期 8 天的上限档）→ days=9，天桶 9 个，window_days=9
+	// 天档位：9 天（保留期 8 天的上限档）→ days=9，天桶 10 个（窗口起点所在日 + 9 天，
+	// 20261126 起从窗口起点所在日补槽），window_days=9
 	day := call(9)
 	if !day.Success {
 		t.Fatalf("9 天档位 success=false, message=%q", day.Message)
@@ -120,8 +121,8 @@ func TestChatAnalysisTotalFullHTTP_HourSpanNotCoerced(t *testing.T) {
 	if day.Days != 9 {
 		t.Errorf("9 天档位 days=%d, want 9", day.Days)
 	}
-	if n := len(day.TimeStats); n != 9 {
-		t.Errorf("9 天档位 time_stats 桶数=%d, want 9 个天桶", n)
+	if n := len(day.TimeStats); n != 10 {
+		t.Errorf("9 天档位 time_stats 桶数=%d, want 10 个天桶（窗口起点所在日 + 9 天）", n)
 	}
 	if wd := windowDays(day.KPI); wd != 9 {
 		t.Errorf("9 天档位 kpi.window_days=%d, want 9", wd)

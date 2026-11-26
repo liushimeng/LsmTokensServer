@@ -117,6 +117,7 @@
   "aiRouteManage.loadingRoutes": "Loading routes… (large datasets may take seconds to minutes, please wait)",
   "aiRouteManage.loadFailedTitle": "Failed to load routes",
   "aiRouteManage.loadFailedHint": "The service may be processing a large dataset or the network is unstable. Click \"Reload route list\" or change the time range and try again.",
+  "aiRouteManage.statsLoadFailed": "Failed to load time-span stats (the counts shown may be from a previous span): {error}",
   "aiRouteManage.reloadList": "Reload route list",
   "aiRouteManage.changeDays": "Change time range",
   "aiRouteManage.noSelectedEndpoints": "No endpoints selected",
@@ -579,6 +580,11 @@
   "cleanup.retentionConfigDesc": "Saved cleanup time config (TransactionRetentionDays={days})",
   "cleanup.retentionConfigDescDisabled": "Cleanup disabled (TransactionRetentionDays=0), data kept forever",
   "cleanup.scheduleNext": "Daily auto cleanup · next run {time}",
+  "cleanup.scheduleResume": "Expired rows remain · resume run #{n} at {time}",
+  "cleanup.scheduleRetry": "Cleanup failed · auto retry at {time}",
+  "cleanup.resuming": "⏳ Auto-resuming (no manual action needed)",
+  "cleanup.backlogWaiting": "Expired rows still pending · next cleanup at {time}",
+  "cleanup.reportSpanHint": "Cleanup reports are kept long-term; the time span is not limited by transaction retention",
   "cleanup.scheduleDisabled": "Cleanup service disabled",
   "cleanup.currentKeptLabel": "Current kept data (TAgentHttpTransactionDataItem): ",
   "cleanup.coverageTitle": "Cleanup Data Coverage",
@@ -1585,5 +1591,6 @@
   "serviceQuality.table.coeff30d": "30-day congestion",
   "serviceQuality.table.title": "Model quality details (24h / 7d / 30d)",
   "serviceQuality.window30d": "Last 30 days",
+  "serviceQuality.retentionLimited": "Transactions are kept for {days} days; earlier periods in the {windows} window have no data",
   "serviceQuality.unit.times": "{count}"
 }

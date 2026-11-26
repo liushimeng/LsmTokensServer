@@ -79,6 +79,21 @@ export function buildSpanLevels(maxSpanHours, levels = DEFAULT_LEVELS) {
   return all.map((h) => ({ span: hoursToSpan(h), hours: h }))
 }
 
+// buildDaySpanLevels 按天数数组构造档位（{span, hours}）。span 为正值天，与统一编码一致。
+// 用于不使用动态档位（retention+1 天上限）的页面，如清理报告页。
+export function buildDaySpanLevels(days) {
+  return days.map((d) => ({ span: d, hours: d * 24 }))
+}
+
+// CLEANUP_REPORT_SPAN_DAYS 清理报告页的时间跨度档位（天）。
+//
+// 清理报告存于 TAgentHttpTransactionCleanupReport（每天 8 张分表各 1 行），**不受**
+// transactionRetentionDays 物理清理（1 年 ≈ 2920 行）。因此报告历史的可查询窗口不应随
+// 交易明细保留期收缩：保留期 8 天时若沿用动态档位，上限只有 9 天，运维将看不到
+// 9 天之前的清理记录与每日趋势（20261126 阶段DI 修正）。
+// 天粒度：报告按「清理日期 + 分表」记录，小时档没有意义。
+export const CLEANUP_REPORT_SPAN_DAYS = [1, 3, 7, 14, 30, 60, 90, 180, 365]
+
 // nearestSpan 旧值就近迁移：localStorage / URL 里存的历史档位不在新档位列表时，
 // 找时间跨度最接近的档（0/全部 → 最大档）。
 export function nearestSpan(levels, raw) {

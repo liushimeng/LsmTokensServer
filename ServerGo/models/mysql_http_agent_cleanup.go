@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -26,13 +27,16 @@ import (
 //
 // 设计：
 //   1. 配置：server_conf.go TransactionRetentionDays（默认 8 天；0 = 禁用）
-//   2. 调度：每天 LSM_CLEANUP_HOUR 触发（默认凌晨 3 点），服务启动 30s 后
+//   2. 调度：每天 LSM_CLEANUP_HOUR:30 触发（默认凌晨 03:30），服务启动 30s 后
 //      先跑一次（让 MySQL/缓存就绪）
 //   3. 清理策略：
 //      a) Step 1: 边扫边删（keyset 分页 + 分批硬删除，Unscoped + 小事务节流）
 //      b) Step 2: 写清理报告 TAgentHttpTransactionCleanupReport
 //   4. 容错：单张分表清理失败 → 写 status=failed 报告 + 继续下一张表，不中断
 //   5. 优雅退出：通过 getAppContext() 监听 SIGINT/SIGTERM
+//   6. 续跑（20261126 阶段DI）：单张分表受 cleanupScanCtxTimeout 限制，一轮不一定
+//      删得完（status=partial）。只要还有分表 partial，冷却 cleanupResumeDelay 后
+//      立即续跑，直到全部分表 success —— 保留期才是真实生效的（见 transactionCleanupLoop）
 //
 // 历史备注（v2.0.x 起移除表重建）：
 //   早期版本在删除后会执行 ALTER TABLE ... ENGINE=InnoDB 重建表来释放磁盘
@@ -56,6 +60,12 @@ type cleanupServiceState struct {
 	earliestTransactionAt time.Time // 所有浏览记录分表中最早的保存时间
 	latestTransactionAt   time.Time // 所有浏览记录分表中最新的保存时间
 	lastCutoffTime        time.Time // 最近一次清理使用的过期判定时间
+	// 20261126 阶段DI：调度器真实状态（供 /CleanupReport 页面展示「追赶中 / 续跑」）
+	nextRunAt      time.Time // 下一次清理执行时刻（日程 / 失败重跑 / partial 续跑）
+	nextRunReason  string    // schedule | failed_rerun | partial_resume
+	resumeRuns     int       // 当前这轮追赶已续跑的次数
+	lastPartial    int       // 上次运行结束时仍有过期行未清理完的分表数（>0 即未达到保留期）
+	lastRunDeleted int64     // 上次运行删除的行数（各分表之和）
 }
 
 var cleanupState cleanupServiceState
@@ -112,7 +122,7 @@ func StartTransactionCleanupService(cfg *config.LsmTokensServerConfig) {
 
 // transactionCleanupLoop 后台清理主循环
 //
-// 启动 30s 后先跑一次（让 MySQL/缓存就绪），之后每天 LSM_CLEANUP_HOUR 触发。
+// 启动 30s 后先跑一次（让 MySQL/缓存就绪），之后每天 LSM_CLEANUP_HOUR:30 触发（默认 03:30）。
 // 监听 getAppContext() 实现优雅退出。
 //
 // v2.0.67 补偿调度：单次运行写出的报告里若有 failed 分表，60s 后自动重跑一次
@@ -120,17 +130,28 @@ func StartTransactionCleanupService(cfg *config.LsmTokensServerConfig) {
 // 连接级瞬时故障（invalid connection / MySQL 短暂抖动），等 24 小时到下一天
 // 才自愈，期间报告页持续挂「❌ 失败」；而失败分表的已删行数仍在累积，
 // 立即重跑通常能直接清完。重跑是幂等的（报告按 cleanup_date+sub_table_index
-// upsert，同一分表当天只保留最后一次结果）。
+// upsert；20261126 起同一天多次运行的删除量累加，见 saveCleanupReport）。
+//
+// 20261126 阶段DI 续跑调度（partial → resume）：
+//
+//	背景（生产实证 2026-11-25/26）：保留期 15 → 8 天后，单行体积涨到 ≈2.5MB 的大分表
+//	一轮 10 分钟只能删 3500~7000 行，而该表日写入 578~38376 行。旧实现只对 failed
+//	补偿重跑、对 partial 要等次日 03:30 —— 每天最多删一轮，吞吐长期低于写入量，
+//	过期数据越积越多（实测配置 8 天、库里实际存了 14 天，25455 行过期未删）。
+//	「保存 N 天」必须由调度器保证：只要还有分表 partial，冷却后立即续跑，
+//	直至全部分表 success；之后再回到每日日程。
+//
+// 决策纯函数见 cleanupSchedule.plan（可单测），本函数只负责定时器与状态落盘。
 //
 // 模式参考：
 //   - spider_cdp_browser.go healthCheckLoop（ctx 取消 + ticker）
 //   - sessionCleanupLoop（简单 ticker）
 func transactionCleanupLoop(cfg *config.LsmTokensServerConfig) {
-	// 首次启动 30s 后跑一次
-	timer := time.NewTimer(30 * time.Second)
+	timer := time.NewTimer(cleanupInitialDelay)
 	defer timer.Stop()
 
-	consecutiveFailedRuns := 0
+	var sched cleanupSchedule
+	setCleanupNextRun(time.Now().Add(cleanupInitialDelay), cleanupNextReasonSchedule, 0)
 
 	for {
 		select {
@@ -138,29 +159,28 @@ func transactionCleanupLoop(cfg *config.LsmTokensServerConfig) {
 			logger.Printf("[CLEANUP] service stopping due to app context cancellation")
 			return
 		case <-timer.C:
-			failedCount := runDailyCleanup(cfg)
+			res := runCleanupOnce(cfg)
 
-			if failedCount > 0 {
-				consecutiveFailedRuns++
-				if consecutiveFailedRuns <= cleanupAutoRerunMaxAttempts {
-					// 有分表失败：60s 后补偿重跑（瞬时连接故障大概率已恢复）
-					logger.Printf("[CLEANUP] %d sub-table(s) failed; auto rerun %d/%d in %v",
-						failedCount, consecutiveFailedRuns, cleanupAutoRerunMaxAttempts, cleanupAutoRerunDelay)
-					timer.Reset(cleanupAutoRerunDelay)
-					continue
-				}
-				logger.Printf("[CLEANUP] %d sub-table(s) still failing after %d auto reruns; wait for next scheduled run",
-					failedCount, cleanupAutoRerunMaxAttempts)
+			delay, reason, cont := sched.plan(res)
+			if cont {
+				setCleanupNextRun(time.Now().Add(delay), reason, sched.resumeRuns)
+				logger.Printf("[CLEANUP] %s scheduled in %v (resume_runs=%d)", reason, delay, sched.resumeRuns)
+				timer.Reset(delay)
+				continue
 			}
-			consecutiveFailedRuns = 0
 
-			// 计算下次执行时间（默认凌晨 3 点）
+			// 无需补偿 / 续跑：预算清零，回到每日日程
+			sched = cleanupSchedule{}
 			next := nextCleanupTime()
+			setCleanupNextRun(next, cleanupNextReasonSchedule, 0)
 			timer.Reset(time.Until(next))
 			logger.Printf("[CLEANUP] next run scheduled at %s", next.Format("2006-01-02 15:04:05"))
 		}
 	}
 }
+
+// cleanupInitialDelay 服务启动后首次清理的延迟（让 MySQL / 缓存就绪）。
+const cleanupInitialDelay = 30 * time.Second
 
 // cleanupAutoRerunDelay 有分表清理失败时的自动重跑间隔。
 const cleanupAutoRerunDelay = 60 * time.Second
@@ -171,18 +191,126 @@ const cleanupAutoRerunDelay = 60 * time.Second
 // 超时），继续重跑只是空转，交还给下一天的正常日程（或下次服务重启）。
 const cleanupAutoRerunMaxAttempts = 5
 
+// cleanupResumeDelay partial 续跑的冷却间隔。
+//
+// 两轮删除之间给磁盘 / page cleaner 一个喘息窗口：单表一轮已连续写了 10 分钟
+// （cleanupScanCtxTimeout），冷却 1 分钟后继续，占空比 ≈ 91%。稳态下每天过期量
+// 通常 2~3 轮即可清完，只有积压收敛期才会长时间连续续跑。
+const cleanupResumeDelay = 60 * time.Second
+
+// cleanupResumeMaxRuns 单次日程内 partial 续跑次数上限（防呆，不是调优项）。
+//
+// 续跑只在「确有过期行且本轮有进展」时发生，过期集合单调收缩，正常情况必然收敛；
+// 该上限只为极端情况（续跑条件被错误满足导致空转）兜底：72 轮 ≈ 12 小时删除时长，
+// 按 5000 行/轮估算 ≈ 36 万行/天，约为观测到的最大日写入量（3.8 万行）的 9 倍。
+// 触顶后回到每日日程，下一轮日程重新计数。
+const cleanupResumeMaxRuns = 72
+
+// cleanupResumeMaxStalled 连续多少轮「有 partial 分表却一行未删」后放弃续跑。
+//
+// partial 且零删除说明单表 ctx 在首批扫/删之前就耗尽（或扫到行却一行没删掉），
+// 属于确定性故障而非「没删完」；连续 2 轮零进展即停，交给每日日程 / 人工介入。
+const cleanupResumeMaxStalled = 2
+
+// 下一次清理的调度原因（GetCleanupStateSnapshot 的 next_run_reason，前端据此展示）
+const (
+	cleanupNextReasonSchedule      = "schedule"       // 每日日程（LSM_CLEANUP_HOUR:30）
+	cleanupNextReasonFailedRerun   = "failed_rerun"   // 有分表 failed，60s 后补偿重跑
+	cleanupNextReasonPartialResume = "partial_resume" // 有分表 partial（过期行未删完），冷却后续跑
+)
+
+// cleanupRunResult 单次完整清理的结果（调度决策输入）
+type cleanupRunResult struct {
+	failedTables  int   // status=failed 的分表数
+	partialTables int   // status=partial 的分表数（仍有过期行未处理完）
+	deletedRows   int64 // 本次运行各分表删除行数之和（含 failed 分表的已删部分）
+}
+
+// cleanupSchedule 两次每日日程之间的补偿 / 续跑预算
+type cleanupSchedule struct {
+	failedRuns  int // 连续出现 failed 分表的运行次数
+	resumeRuns  int // 连续出现 partial 分表的续跑决策次数
+	stalledRuns int // 连续「有 partial 分表却零删除」的续跑决策次数
+}
+
+// plan 根据本次运行结果决定下一步：返回 (延迟, 原因, 是否需要再跑一次)。
+//
+// 优先级：failed 重跑 > partial 续跑 > 每日日程。
+//   - failed > 0 且重跑预算未耗尽：cleanupAutoRerunDelay 后补偿重跑（v2.0.67 原语义）
+//   - failed 重跑预算耗尽：若同时还有 partial 分表，退化为按 partial 续跑
+//     （每轮仍会重试 failed 分表，但不让它阻塞其它分表收敛）；否则等每日日程
+//   - partial > 0：cleanupResumeDelay 后续跑，直到没有 partial 分表；
+//     连续 cleanupResumeMaxStalled 轮零进展、或续跑轮数超过 cleanupResumeMaxRuns 则停
+//   - 其余：回到每日日程
+func (s *cleanupSchedule) plan(res cleanupRunResult) (time.Duration, string, bool) {
+	if res.failedTables > 0 {
+		s.failedRuns++
+		if s.failedRuns <= cleanupAutoRerunMaxAttempts {
+			logger.Printf("[CLEANUP] %d sub-table(s) failed; auto rerun %d/%d in %v",
+				res.failedTables, s.failedRuns, cleanupAutoRerunMaxAttempts, cleanupAutoRerunDelay)
+			return cleanupAutoRerunDelay, cleanupNextReasonFailedRerun, true
+		}
+		logger.Printf("[CLEANUP] %d sub-table(s) still failing after %d auto reruns",
+			res.failedTables, cleanupAutoRerunMaxAttempts)
+	} else {
+		s.failedRuns = 0
+	}
+
+	if res.partialTables > 0 {
+		s.resumeRuns++
+		if res.deletedRows > 0 {
+			s.stalledRuns = 0
+		} else {
+			s.stalledRuns++
+		}
+		if s.stalledRuns >= cleanupResumeMaxStalled {
+			logger.Printf("[CLEANUP] %d sub-table(s) partial but no rows deleted for %d resume run(s); wait for next scheduled run",
+				res.partialTables, s.stalledRuns)
+			return 0, "", false
+		}
+		if s.resumeRuns > cleanupResumeMaxRuns {
+			logger.Printf("[CLEANUP] resume budget exhausted (%d runs, %d sub-table(s) still partial); wait for next scheduled run",
+				cleanupResumeMaxRuns, res.partialTables)
+			return 0, "", false
+		}
+		logger.Printf("[CLEANUP] %d sub-table(s) still have expired rows (deleted %d rows this run); resume %d/%d in %v",
+			res.partialTables, res.deletedRows, s.resumeRuns, cleanupResumeMaxRuns, cleanupResumeDelay)
+		return cleanupResumeDelay, cleanupNextReasonPartialResume, true
+	}
+
+	s.resumeRuns = 0
+	s.stalledRuns = 0
+	return 0, "", false
+}
+
+// setCleanupNextRun 记录调度器的下一次执行计划（仅状态展示，不参与调度）。
+func setCleanupNextRun(at time.Time, reason string, resumeRuns int) {
+	cleanupState.mu.Lock()
+	cleanupState.nextRunAt = at
+	cleanupState.nextRunReason = reason
+	cleanupState.resumeRuns = resumeRuns
+	cleanupState.mu.Unlock()
+}
+
 // runDailyCleanup 执行一次完整清理：遍历所有分表 + 写报告
 //
-// 串行处理 8 张分表（避免并发 OPTIMIZE TABLE 互相阻塞）。
-// 单表失败不影响其他表继续执行（v2.0.24 启动钩子 CleanupEmptySpiderDailyInfos 同款容错）。
-//
-// 返回：本次运行中 status=failed 的分表数量（v2.0.67 起驱动自动补偿重跑）。
+// 兼容包装：仅返回 status=failed 的分表数（v2.0.67 起驱动自动补偿重跑；
+// 续跑调度改用 runCleanupOnce 的完整结果）。
 func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
+	return runCleanupOnce(cfg).failedTables
+}
+
+// runCleanupOnce 执行一次完整清理并返回完整结果：遍历所有分表 + 写报告
+//
+// 串行处理 8 张分表（避免并发删除互相争抢磁盘 IO）。
+// 单表失败不影响其他表继续执行（v2.0.24 启动钩子 CleanupEmptySpiderDailyInfos 同款容错）。
+func runCleanupOnce(cfg *config.LsmTokensServerConfig) cleanupRunResult {
+	var res cleanupRunResult
 	if cfg == nil || database.DB == nil {
-		return 0
+		return res
 	}
 	if cfg.TransactionRetentionDays <= 0 {
-		return 0
+		return res
 	}
 
 	start := time.Now()
@@ -195,9 +323,11 @@ func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
 		cleanupState.running = false
 		cleanupState.lastRunAt = time.Now()
 		cleanupState.lastDurationMs = time.Since(start).Milliseconds()
+		cleanupState.lastPartial = res.partialTables
+		cleanupState.lastRunDeleted = res.deletedRows
 		cleanupState.mu.Unlock()
-		logger.Printf("[CLEANUP] daily cleanup completed in %d ms (failed_tables=%d)",
-			time.Since(start).Milliseconds(), failedTables)
+		logger.Printf("[CLEANUP] daily cleanup completed in %d ms (failed_tables=%d partial_tables=%d deleted_rows=%d)",
+			time.Since(start).Milliseconds(), res.failedTables, res.partialTables, res.deletedRows)
 	}()
 
 	cutoff := time.Now().Add(-time.Duration(cfg.TransactionRetentionDays) * 24 * time.Hour)
@@ -226,12 +356,19 @@ func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
 
 		reportCount++
 		report := cleanupOneSubTable(tableName, i, cutoff, cfg.TransactionRetentionDays, today)
+		res.deletedRows += report.DeletedRows
 		if report.Status != "success" {
 			runErrors = append(runErrors, fmt.Sprintf("%s: %s", tableName, report.ErrorMsg))
-			if report.Status == "failed" {
+			switch report.Status {
+			case "failed":
 				failedTables++
+			case "partial":
+				res.partialTables++
 			}
 		}
+		// 本轮值先留底：saveCleanupReport 会把报告累加到当日已有记录上
+		// （deleted/tokens/duration 都会变），日志与调度统计要的是本轮值
+		deletedRows, tokensAll, durationMs := report.DeletedRows, report.DeletedTokensAll, report.DurationMs
 		if err := saveCleanupReport(&report); err != nil {
 			runErrors = append(runErrors, fmt.Sprintf("save report %s: %v", tableName, err))
 			logger.Printf("[WARNING] failed to write cleanup report for %s: %v", tableName, err)
@@ -239,8 +376,8 @@ func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
 		}
 
 		logger.Printf("[CLEANUP] table=%s status=%s deleted=%d tokens=%d duration=%dms%s",
-			tableName, report.Status, report.DeletedRows,
-			report.DeletedTokensAll, report.DurationMs,
+			tableName, report.Status, deletedRows,
+			tokensAll, durationMs,
 			func() string {
 				if report.ErrorMsg != "" {
 					return " err=" + report.ErrorMsg
@@ -248,6 +385,7 @@ func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
 				return ""
 			}())
 	}
+	res.failedTables = failedTables
 
 	cleanupState.mu.Lock()
 	cleanupState.lastReportCount = reportCount
@@ -257,7 +395,7 @@ func runDailyCleanup(cfg *config.LsmTokensServerConfig) int {
 	// v2.0.63: 清理完成后让分表元数据缓存过期，/CleanupReport 页面下一轮
 	// 访问能立刻看到删除后的最新行数（而不是等 10 分钟 TTL 自然过期）。
 	InvalidateSubTableInspector()
-	return failedTables
+	return res
 }
 
 func saveCleanupReport(report *TAgentHttpTransactionCleanupReport) error {
@@ -266,6 +404,11 @@ func saveCleanupReport(report *TAgentHttpTransactionCleanupReport) error {
 	}
 	if report == nil {
 		return fmt.Errorf("清理报告不能为空")
+	}
+
+	// 20261126 阶段DI：同一天多次运行时删除量累加（失败重跑 / partial 续跑）
+	if err := accumulateCleanupReport(report); err != nil {
+		return err
 	}
 
 	return database.DB.Table(CleanupReportTableName).Clauses(clause.OnConflict{
@@ -285,6 +428,35 @@ func saveCleanupReport(report *TAgentHttpTransactionCleanupReport) error {
 			"created_at",
 		}),
 	}).Create(report).Error
+}
+
+// accumulateCleanupReport 把本次运行结果累加到同一分表当天的已有报告上。
+//
+// 同一天同一分表可能运行多次：failed 补偿重跑（v2.0.67）、partial 续跑（20261126）、
+// 服务重启后的启动清理。旧实现每次整体覆盖，报告只保留「最后一次」的删除量 ——
+// 一天续跑 N 轮时，前面各轮删掉的行数在 /CleanupReport 的日趋势、累计 KPI、
+// 分表占比里全部丢失。累加后「当天删除量」才与真实删除一致：
+//   - deleted_rows / deleted_tokens_* / duration_ms：与已有报告相加
+//   - status / error_msg / cutoff_time / created_at：取最后一次运行（报告终态）
+//
+// 读取已有报告失败时原样返回错误（由调用方记入 lastError），不影响已经生效的删除。
+func accumulateCleanupReport(report *TAgentHttpTransactionCleanupReport) error {
+	var prev TAgentHttpTransactionCleanupReport
+	err := database.DB.Table(CleanupReportTableName).
+		Where("cleanup_date = ? AND sub_table_index = ?", report.CleanupDate, report.SubTableIndex).
+		First(&prev).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil // 当天首轮：无需累加
+	}
+	if err != nil {
+		return fmt.Errorf("读取当日已有清理报告失败: %w", err)
+	}
+	report.DeletedRows += prev.DeletedRows
+	report.DeletedTokensIn += prev.DeletedTokensIn
+	report.DeletedTokensOut += prev.DeletedTokensOut
+	report.DeletedTokensAll += prev.DeletedTokensAll
+	report.DurationMs += prev.DurationMs
+	return nil
 }
 
 // GetTransactionTimeBoundaries 返回所有浏览记录分表的最早和最新保存时间。
@@ -324,15 +496,21 @@ func GetTransactionTimeBoundaries(subTableNum int) (time.Time, time.Time, error)
 	return earliest, latest, nil
 }
 
+// cleanupPartialMsgFormat partial 报告的 error_msg 文案（服务端中文，前端原样展示）。
+//
+// 语义变化（20261126 阶段DI）：partial 不再是「等明天」，而是「服务会自动续跑」。
+const cleanupPartialMsgFormat = "已删除 %d 行；本轮清理时限已到，服务将自动续跑清理剩余过期行"
+
 // cleanupOneSubTable 清理单张分表：边扫边删 → 构建报告
 //
 // 流程：
-//   1. scanAndDeleteExpired: keyset 分页扫描 + 分批硬删除（小事务 + 节流）
-//   2. 构建清理报告（freed_bytes 恒为 0 — v2.0.x 起不再执行表重建）
+//  1. scanAndDeleteExpired: keyset 分页扫描 + 分批硬删除（小事务 + 节流）
+//  2. 构建清理报告（freed_bytes 恒为 0 — v2.0.x 起不再执行表重建）
 //
 // 状态语义：
 //   - success: 全部过期行删除完成
-//   - partial: ctx 超时，部分行未处理（下次运行自动继续）
+//   - partial: 单表 ctx 超时，部分行未处理（20261126 起：调度器冷却后自动续跑，
+//     不必等次日；见 transactionCleanupLoop / cleanupSchedule.plan）
 //   - failed: 扫描/删除出错（已删条数仍在报告中记录）
 func cleanupOneSubTable(tableName string, index int, cutoff time.Time, retentionDays int, today string) TAgentHttpTransactionCleanupReport {
 	start := time.Now()
@@ -368,7 +546,7 @@ func cleanupOneSubTable(tableName string, index int, cutoff time.Time, retention
 
 	if partial {
 		report.Status = "partial"
-		report.ErrorMsg = fmt.Sprintf("已删除 %d 行；本次 ctx 超时，分表下次继续清理", deleted)
+		report.ErrorMsg = fmt.Sprintf(cleanupPartialMsgFormat, deleted)
 	}
 
 	report.DurationMs = time.Since(start).Milliseconds()
@@ -485,6 +663,11 @@ const statsCleanupScanBatch = 1000
 // 不复用 database.StatsDB() 的 25s 上限：清理是分批后台任务，25s 只够处理 ~1000 行
 // 不足以完成一张大表。10 分钟能稳定覆盖单张 60-80GB 分表，且仍能通过
 // context.WithTimeout 触发 MySQL KILL 与连接归还。
+//
+// 注意：ctx 只绑定扫描语句；删除批次（deleteExpiredIDsPaged，单批 1000 行）刻意不绑定
+// ctx —— 让在途批次完整提交并计入报告，否则被取消的半批行会「删了但没数」。因此
+// 单表会话实际时长 ≈ 10 分钟 + 至多一个删除批次（大 body 行实测最多数分钟），
+// 会话结束时由 partial 语义交给续跑继续（见 transactionCleanupLoop）。
 const cleanupScanCtxTimeout = 10 * time.Minute
 
 // cleanupMaxConsecutiveFailures 连续扫/删失败达到该次数后放弃当前分表。
@@ -797,8 +980,8 @@ func cleanupSleepRetryable(ctx context.Context, d time.Duration) bool {
 
 // nextCleanupTime 计算下次清理时间
 //
-// 默认凌晨 LSM_CLEANUP_HOUR（默认 3 点）。若当前时间已过今日的 hour:minute，
-// 则返回明天同时刻。
+// 每日日程：LSM_CLEANUP_HOUR 点 30 分（默认凌晨 03:30，分钟固定为 30）。
+// 若当前时间已过今日的 hour:30，则返回明天同时刻。
 func nextCleanupTime() time.Time {
 	hour := getCleanupRunHour()
 	now := time.Now()
@@ -845,9 +1028,26 @@ func getCleanupBatchSize() int {
 //
 // 返回 snapshot 包含：enabled / retention_days / running / last_run_at / last_duration_ms /
 // last_error / last_report_count / earliest_transaction_at / latest_transaction_at / last_cutoff_time
+//
+// 20261126 阶段DI 新增调度器字段：
+//   - next_run_at / next_run_reason：调度器真实的下一次执行时刻与原因
+//     （schedule=每日日程 / failed_rerun=失败重跑 / partial_resume=过期行未删完的续跑）。
+//     旧实现恒返回 nextCleanupTime()，补偿重跑期间页面显示的「下次执行」是错的。
+//   - resume_runs：当前这轮追赶已续跑的次数
+//   - catching_up：上次运行结束时仍有分表存在过期行未清理完（保留期尚未达到）
+//   - last_run_deleted_rows：上次运行删除的行数（各分表之和）
 func GetCleanupStateSnapshot() map[string]interface{} {
 	cleanupState.mu.Lock()
 	defer cleanupState.mu.Unlock()
+	nextRunAt := cleanupState.nextRunAt
+	reason := cleanupState.nextRunReason
+	if nextRunAt.IsZero() && cleanupState.isEnabled {
+		// 调度循环尚未排程（服务刚启动 / 单测直接调用）：沿用每日日程推算
+		nextRunAt = nextCleanupTime()
+		reason = cleanupNextReasonSchedule
+	}
+	// 清理已禁用（transactionRetentionDays=0）：next_run_at 返回零值，
+	// /CleanupReport 页面据此显示「清理服务已禁用」，而不是一个永远不会发生的「下次执行」。
 	return map[string]interface{}{
 		"enabled":                 cleanupState.isEnabled,
 		"retention_days":          cleanupState.retentionDays,
@@ -859,7 +1059,11 @@ func GetCleanupStateSnapshot() map[string]interface{} {
 		"earliest_transaction_at": cleanupState.earliestTransactionAt,
 		"latest_transaction_at":   cleanupState.latestTransactionAt,
 		"last_cutoff_time":        cleanupState.lastCutoffTime,
-		"next_run_at":             nextCleanupTime(),
+		"next_run_at":             nextRunAt,
+		"next_run_reason":         reason,
+		"resume_runs":             cleanupState.resumeRuns,
+		"catching_up":             cleanupState.lastPartial > 0,
+		"last_run_deleted_rows":   cleanupState.lastRunDeleted,
 	}
 }
 

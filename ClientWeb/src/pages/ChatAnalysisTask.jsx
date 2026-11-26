@@ -56,10 +56,14 @@ export default function ChatAnalysisTask({ route }) {
     } finally { setLoading(false) }
   }
 
-  // 路由带参进入时自动查询（等待档位就绪）
+  // 档位就绪后首查 + 切换时间跨度时按新档位重查（20261126 修正，与 ChatAnalysisSession 同）。
+  // 旧实现只在路由带参（user+model）时随 days 重查：从侧边菜单进入页面后切换档位
+  // 只会改页头文案，表格仍停留在旧档位数据。hasKey 未具备时等待下方 effect 选模型后首查。
   useEffect(() => {
     if (days === null) return
-    if (init.userName && init.modelName) { doQuery(); return }
+    if (isAdmin && init.userName && init.modelName) { doQuery(); return }
+    if (!hasKey) return
+    doQuery()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days])
 
@@ -104,7 +108,7 @@ export default function ChatAnalysisTask({ route }) {
       <PageHeader icon="💬" title={t('chatAnalysisTask.title')}
         breadcrumb={[t('nav.analysis'), t('nav.chatAnalysisTask')]}
         info={[
-          <span key="total">{t('chatAnalysisTask.totalCount', { count: data?.total_count ?? 0 }) || `共 ${data?.total_count ?? 0} 条`}</span>,
+          <span key="total">{t('chatAnalysisTask.totalCount', { count: data?.total_tasks ?? 0 }) || `共 ${data?.total_tasks ?? 0} 条`}</span>,
           <span key="range">{spanRangeText(t, days, 'chatAnalysisTask.daysRange')}</span>,
         ]}
         actions={<button className="btn" onClick={() => doQuery()}>{t('common.refresh')}</button>}

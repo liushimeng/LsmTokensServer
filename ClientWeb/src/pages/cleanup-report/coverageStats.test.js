@@ -14,7 +14,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import url from 'node:url'
-import { aggregateTables, spanDaysBetween, retentionJudgment, buildSubTableShares } from './coverageStats.js'
+import { aggregateTables, spanDaysBetween, retentionJudgment, retentionBacklogToleranceDays, buildSubTableShares } from './coverageStats.js'
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url))
 const localesDir = path.resolve(__dirname, '../../i18n/locales')
@@ -74,6 +74,20 @@ function ok(cond, name) {
   ok(retentionJudgment(30, 0).key === 'cleanup.judgmentDisabled', 'judgment 配置 0 → 清理已禁用')
   ok(retentionJudgment(0, 30).key === 'cleanup.judgmentNoData', 'judgment 跨度 0 → 暂无数据')
   ok(retentionJudgment(35, 30).tone === 'warn' && retentionJudgment(40, 30).tone === 'off', 'judgment tone 分级')
+
+  // 20261126 阶段DI：保留期收紧到 8 天后，「轻度积压 / 清理异常」的阈值随保留期缩放
+  // （历史固定 +7 天是按 60 天保留期设计的，8 天时 +7 天意味着存到 15 天仍只算轻度积压）。
+  ok(retentionBacklogToleranceDays(30) === 7, '保留期 30 天 → 容忍 7 天（历史行为不变）')
+  ok(retentionBacklogToleranceDays(15) === 7, '保留期 15 天 → 容忍 7 天')
+  ok(retentionBacklogToleranceDays(8) === 4, '保留期 8 天 → 容忍 4 天（+7 天近乎翻倍，改按比例收紧）')
+  ok(retentionBacklogToleranceDays(1) === 2, '保留期 1 天 → 容忍 2 天（下限）')
+  ok(retentionJudgment(9, 8).key === 'cleanup.coverageNormal', '保留期 8 天、跨度 9 天 → 正常')
+  ok(retentionJudgment(10, 8).key === 'cleanup.coverageBacklog', '保留期 8 天、跨度 10 天 → 轻度积压')
+  ok(retentionJudgment(12, 8).key === 'cleanup.coverageBacklog', '保留期 8 天、跨度 12 天 → 轻度积压（= 保留期+4）')
+  ok(retentionJudgment(13, 8).key === 'cleanup.coverageAbnormal', '保留期 8 天、跨度 13 天 → 清理异常（> 保留期+4）')
+  ok(retentionJudgment(14, 8).key === 'cleanup.coverageAbnormal', '保留期 8 天、跨度 14 天（生产实测值）→ 清理异常')
+  ok(retentionJudgment(3, 1).key === 'cleanup.coverageBacklog', '保留期 1 天、跨度 3 天 → 轻度积压')
+  ok(retentionJudgment(4, 1).key === 'cleanup.coverageAbnormal', '保留期 1 天、跨度 4 天 → 清理异常')
 }
 
 // ===== 4. buildSubTableShares =====

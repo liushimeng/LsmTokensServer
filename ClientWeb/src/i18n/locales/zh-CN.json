@@ -144,6 +144,7 @@
   "aiRouteManage.loadingRoutes": "正在加载路由列表…（数据量大时可能需要几十秒到几分钟，请稍候）",
   "aiRouteManage.loadFailedTitle": "路由列表加载失败",
   "aiRouteManage.loadFailedHint": "可能服务正在处理大量数据，或网络抖动。可点击「重新加载路由列表」或切换统计档位后再试。",
+  "aiRouteManage.statsLoadFailed": "时间跨度统计加载失败（表格中的统计可能停留在旧档位）：{error}",
   "aiRouteManage.reloadList": "重新加载路由列表",
   "aiRouteManage.changeDays": "切换统计档位",
   "aiRouteManage.noSelectedEndpoints": "暂无已选源站",
@@ -606,6 +607,11 @@
   "cleanup.retentionConfigDesc": "保存的清理时间配置（TransactionRetentionDays={days}）",
   "cleanup.retentionConfigDescDisabled": "已禁用清理（配置 TransactionRetentionDays=0），数据永久保留",
   "cleanup.scheduleNext": "每日自动清理 · 下次执行 {time}",
+  "cleanup.scheduleResume": "过期数据未清理完 · 第 {n} 轮续跑 · {time}",
+  "cleanup.scheduleRetry": "清理失败 · {time} 自动重试",
+  "cleanup.resuming": "⏳ 自动续跑中（服务将自动继续清理，无需人工干预）",
+  "cleanup.backlogWaiting": "过期数据仍在追赶，将于 {time} 继续清理",
+  "cleanup.reportSpanHint": "清理报告长期保留，时间跨度不受交易明细保留期限制",
   "cleanup.scheduleDisabled": "清理服务已禁用",
   "cleanup.currentKeptLabel": "现存数据（TAgentHttpTransactionDataItem）：",
   "cleanup.coverageTitle": "数据清理覆盖",
@@ -1596,5 +1602,6 @@
   "serviceQuality.table.coeff30d": "30 天拥堵系数",
   "serviceQuality.table.title": "全模型服务质量明细（24h / 7d / 30d）",
   "serviceQuality.window30d": "近 30 天",
+  "serviceQuality.retentionLimited": "交易明细仅保留 {days} 天，「{windows}」窗口更早的时段无数据",
   "serviceQuality.unit.times": "{count} 次"
 }

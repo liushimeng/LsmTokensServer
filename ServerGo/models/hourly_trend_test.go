@@ -32,14 +32,22 @@ func TestNormalizeHourlyTrendHours(t *testing.T) {
 	}
 }
 
-// buildHourlyTrendPoints 应当产生连续零值桶序列，长度符合 hours 语义。
+// buildHourlyTrendPoints 应当产生连续零值桶序列。
+//
+// 20261126 阶段DI：小时桶数 = hours + 1（含窗口起点所在的部分小时），
+// 保证「各桶之和 = 窗口内总数」；旧实现恰好 hours 个桶，起点小时片段丢失。
 func TestBuildHourlyTrendPoints_Hour(t *testing.T) {
+	now := time.Now()
 	buckets := map[string]*hourlyTrendBucket{
-		nowTruncated().Format("2006-01-02 15:04"): {count: 5, inTokens: 100, outTokens: 50, allTokens: 150},
+		now.Truncate(time.Hour).Format("2006-01-02 15:04"): {count: 5, inTokens: 100, outTokens: 50, allTokens: 150},
 	}
 	points := buildHourlyTrendPoints(buckets, 3, "hour")
-	if len(points) != 3 {
-		t.Fatalf("len(points) = %d, want 3", len(points))
+	if len(points) != 4 {
+		t.Fatalf("len(points) = %d, want 4（hours+1，含窗口起点部分小时）", len(points))
+	}
+	// 首桶应为窗口起点所在小时（旧实现缺失该桶），此处数据落在当前小时 → 首桶为零值
+	if points[0].Date != now.Add(-3*time.Hour).Truncate(time.Hour).Format("2006-01-02 15:04") {
+		t.Errorf("points[0].Date = %s, want 窗口起点所在小时", points[0].Date)
 	}
 	// 末桶应为真实数据
 	last := points[len(points)-1]
@@ -101,9 +109,9 @@ func TestHourlyTrendGranularityThreshold(t *testing.T) {
 	if res720.Granularity != "hour" {
 		t.Errorf("hours=720 should be 'hour', got %s", res720.Granularity)
 	}
-	// 30 天跨度 720 个小时桶（从 start 到 now 逐小时）
-	if len(res720.Points) != 720 {
-		t.Errorf("hours=720 should have 720 hourly points, got %d", len(res720.Points))
+	// 720 小时跨度 → 721 个小时桶（含窗口起点所在的部分小时；20261126 起与总数口径一致）
+	if len(res720.Points) != 721 {
+		t.Errorf("hours=720 should have 721 hourly points, got %d", len(res720.Points))
 	}
 	// 验证小时桶格式（含空格分隔的时间部分）
 	if len(res720.Points) > 0 {
@@ -124,8 +132,8 @@ func TestGetHourlyTrendAll_NilDBSafe(t *testing.T) {
 		if res == nil {
 			t.Fatal("expected non-nil result")
 		}
-		if res.Granularity != "hour" || len(res.Points) != 24 {
-			t.Errorf("got %+v, want hour/24", res)
+		if res.Granularity != "hour" || len(res.Points) != 25 {
+			t.Errorf("got hour/%d, want hour/25", len(res.Points))
 		}
 	}
 	// 当 DB 已初始化（连接到测试库）时跳过此 case（无需断言具体数据）。
@@ -139,7 +147,41 @@ func TestGetHourlyTrendByUser_RequiresUser(t *testing.T) {
 	}
 }
 
-// nowTruncated 测试辅助：截断到整点。
-func nowTruncated() time.Time {
-	return time.Now().Truncate(time.Hour)
+// TestGetHourlyTrendAll_CoversWindowStartHour 趋势序列覆盖窗口起点所在小时（20261126 阶段DI）。
+//
+// 旧实现从 now−(hours−1) 小时起恰好 hours 个桶，窗口起点所在小时的片段（扫描过滤已计入
+// 总数）不进图表 ⇒ 各桶之和 < 总数。现首桶 = 窗口起点所在的整点小时，和等于窗口内行数。
+func TestGetHourlyTrendAll_CoversWindowStartHour(t *testing.T) {
+	cleanup := initTestEnv(t)
+	defer cleanup()
+
+	const hours = 3
+	now := time.Now()
+	// 窗口内 3 行（含紧贴窗口起点之后的一行）；窗口外 1 行
+	insertQoSFixture(t, "ht-u", "ht-m", "ht-dst", "200 OK", now.Add(-time.Duration(hours)*time.Hour).Add(time.Minute), 100, 10)
+	insertQoSFixture(t, "ht-u", "ht-m", "ht-dst", "200 OK", now.Add(-time.Duration(hours/2)*time.Hour), 100, 10)
+	insertQoSFixture(t, "ht-u", "ht-m", "ht-dst", "200 OK", now.Add(-time.Minute), 100, 10)
+	insertQoSFixture(t, "ht-u", "ht-m", "ht-dst", "200 OK", now.Add(-time.Duration(hours)*time.Hour).Add(-time.Minute), 100, 10)
+
+	res, err := GetHourlyTrendAll(testCfg.DBMysqlSubTableNumber, hours)
+	if err != nil {
+		t.Fatalf("GetHourlyTrendAll: %v", err)
+	}
+	if res.Granularity != "hour" {
+		t.Fatalf("granularity=%s, want hour", res.Granularity)
+	}
+	if len(res.Points) != hours+1 {
+		t.Fatalf("points=%d, want %d（hours+1，含窗口起点部分小时）", len(res.Points), hours+1)
+	}
+	wantFirst := now.Add(-time.Duration(hours) * time.Hour).Truncate(time.Hour).Format("2006-01-02 15:04")
+	if res.Points[0].Date != wantFirst {
+		t.Errorf("points[0].Date=%s, want 窗口起点所在小时 %s", res.Points[0].Date, wantFirst)
+	}
+	var sum int64
+	for _, p := range res.Points {
+		sum += p.Count
+	}
+	if sum != 3 {
+		t.Errorf("各桶之和=%d, want 3（窗口内 3 行；窗口外 1 行不得计入）", sum)
+	}
 }

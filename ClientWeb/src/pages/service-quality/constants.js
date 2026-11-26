@@ -144,6 +144,24 @@ export const STAT_WINDOWS = [
   { key: '30d', i18n: 'serviceQuality.statWin30d' },
 ]
 
+// WINDOW_DAYS 各固定窗口的天数（1h 按天折算，仅用于与保留期比较）。
+export const WINDOW_DAYS = { '1h': 1 / 24, '24h': 1, '7d': 7, '30d': 30 }
+
+// retentionLimitedWindows 交易明细保留期短于某个固定窗口时，该窗口只有尾部时段有数据。
+//
+// 20261126 阶段DI：本页窗口（近 1 天 / 1 周 / 1 月）是固定的，而交易明细按
+// transactionRetentionDays 物理清理。保留期 32 天时「近 1 个月」是完整的；收紧到 8 天后
+// 30 天窗口里只有最后 8~9 天有数据（日清理一次，现存最长 = 保留期 + 1 天），页面必须明示，
+// 否则「近 1 个月」趋势/画像会被当成完整月份数据解读。
+// 入参 retentionDays：/TimeSpanConfigInterface 的 transaction_retention_days（0/负 = 清理禁用，数据长期保留）。
+// 返回受影响的窗口 key（升序保持传入顺序）：保留期 8 → ['30d']；保留期 3 → ['7d', '30d']。
+export function retentionLimitedWindows(retentionDays, windows) {
+  const r = Number(retentionDays) || 0 // 字符串/undefined 归一化（页面传入的是 Number(...)||0，这里兜底）
+  if (!(r > 0)) return []
+  const availableDays = r + 1
+  return (windows || Object.keys(WINDOW_DAYS)).filter((w) => (WINDOW_DAYS[w] || 0) > availableDays)
+}
+
 // windowSeries 按趋势窗口取桶序列（30d → 近 30 天逐日桶）
 export function windowSeries(model, win) {
   if (!model) return []
@@ -324,6 +342,18 @@ export function bandOfHour(hour) {
     if (hour >= b.start && hour < b.end) return b.key
   }
   return ''
+}
+
+// bandKeyOfHour 小时 → 时段带 i18n 键后缀；无归属（缺失 / 越界 / 非数值）返回 null。
+//
+// 动态键 t(`serviceQuality.band.${suffix}`) 的调用方必须先用本函数判空：
+// 窗口内无样本时后端不返回 peak_valley（pv 为 {}），peak_hour 为 undefined，
+// 直接拼接会得到键 "serviceQuality.band."，缺键时 t() 原样返回 → 页面上出现原始键。
+export function bandKeyOfHour(hour) {
+  if (hour === null || hour === undefined || hour === '') return null
+  const n = Number(hour)
+  if (!Number.isFinite(n)) return null
+  return bandOfHour(n) || null
 }
 
 // HOUR_PROFILE_METRICS 24 小时时段画像指标集（同一时刻一个 Y 轴，禁止双轴）。

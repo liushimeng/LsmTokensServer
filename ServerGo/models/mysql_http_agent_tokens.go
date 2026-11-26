@@ -265,15 +265,15 @@ func GetTokensRangeStats(userName, modelName string, subTableNum int, days int) 
 		resultMap[r.Date] = r
 	}
 
-	// 小时窗口按覆盖天数补槽（至少当天 1 桶，语义为「今天至今」）
-	dayCount := (spanHours + 23) / 24
-	if dayCount < 1 {
-		dayCount = 1
-	}
+	// 按天补槽：从窗口起点所在日到今天（days != 0 已由上方边界返回保证）。
+	// 小时窗口跨零点时起点在昨天 → 2 桶，保证「各行之和 = 窗口内总数」。
 	now := time.Now()
-	filled := make([]TokensRangeStat, 0, dayCount)
-	for i := dayCount - 1; i >= 0; i-- {
-		date := now.AddDate(0, 0, -i).Format("2006-01-02")
+	dayKeys, ok := SpanDayKeys(now, days)
+	if !ok {
+		dayKeys = []string{now.Format("2006-01-02")} // 防御：span=0 至少给当天 1 桶
+	}
+	filled := make([]TokensRangeStat, 0, len(dayKeys))
+	for _, date := range dayKeys {
 		if stat, ok := resultMap[date]; ok {
 			filled = append(filled, stat)
 		} else {

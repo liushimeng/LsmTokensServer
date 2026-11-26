@@ -7,6 +7,8 @@
 
 import {
   buildSpanLevels,
+  buildDaySpanLevels,
+  CLEANUP_REPORT_SPAN_DAYS,
   nearestSpan,
   normalizeConfig,
   spanLabel,
@@ -91,7 +93,7 @@ eq(nearestSpan(null, 3), 3, '档位未加载时透传')
 // 记忆值都必须吸附到新档位内，绝不能落到上限之外。
 const levels8 = buildSpanLevels(9 * 24)
 eq(levels8[levels8.length - 1].hours, 216, 'retention=8 末档 216h（9 天）')
-eq(nearestSpan(levels8, 30), 9, 'CleanupReport 默认 30 天 → 最大档 9d')
+eq(nearestSpan(levels8, 30), 9, '动态档位下 30 天 → 最大档 9d（CleanupReport 已改用自有固定档位，见下）')
 eq(nearestSpan(levels8, 7), 5, 'ChatAnalysisTotal 默认 7 天 → 就近 5d')
 eq(nearestSpan(levels8, 3), 2, '多数页面默认 3 天 → 就近 2d')
 eq(nearestSpan(levels8, 16), 9, '旧记忆值 16 天（retention=15 的上限档）→ 9d')
@@ -100,6 +102,20 @@ for (const raw of [30, 60, 90, 365]) {
   const snap = nearestSpan(levels8, raw)
   eq(snap <= 9 && levels8.some((l) => l.span === snap), true, `旧值 ${raw} 天吸附后落在档位内（${snap}）`)
 }
+
+// ---------- 清理报告页固定档位（20261126 阶段DI） ----------
+// 清理报告表不受 transactionRetentionDays 清理，报告历史长期保留，
+// 因此该页的时间跨度不再随交易明细保留期收缩（保留期 8 天时仍可回看 365 天）。
+const reportLevels = buildDaySpanLevels(CLEANUP_REPORT_SPAN_DAYS)
+eq(reportLevels.map((l) => l.span), [1, 3, 7, 14, 30, 60, 90, 180, 365], '清理报告档位为 9 档天粒度')
+eq(reportLevels.map((l) => l.hours), [24, 72, 168, 336, 720, 1440, 2160, 4320, 8760], '清理报告档位小时数正确')
+eq(nearestSpan(reportLevels, 30), 30, '清理报告默认 30 天 → 精确命中 30d 档')
+eq(nearestSpan(reportLevels, 9), 7, '清理报告旧记忆值 9 天 → 就近 7d 档')
+eq(nearestSpan(reportLevels, 0), 365, '清理报告旧值 0(全部) → 最大档 365d')
+eq(nearestSpan(reportLevels, -12), 1, '清理报告旧值 12 小时 → 就近 1d 档')
+eq(nearestSpan(reportLevels, 90), 90, '清理报告 90 天 → 精确命中')
+eq(spanLabel(365, 0), { key: 'timeRange.lastNDays', vars: { n: 365 } }, 'plainMaxLabel：末档用普通「最近 N 天」文案（不带「全部保留期」）')
+eq(spanLabel(365, 365 * 24), { key: 'timeRange.maxDays', vars: { n: 365 } }, '动态档位末档仍带「全部保留期」文案')
 
 // ---------- 页面头部时间范围文案 ----------
 // 小时档位 span 为负值，不得再显示成「近 -12 天」

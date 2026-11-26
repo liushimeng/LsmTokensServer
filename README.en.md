@@ -273,7 +273,7 @@ Four scheduling algorithms are supported:
 |:----------:|:----------:|
 | ![Model Info](docs/screenshots/manager/M06-model-info-full.png) | ![Agent Info](docs/screenshots/manager/M07-agent-info-full.png) |
 
-> 🧹 **Retention**: default 15-day conversation retention. The Cleanup Report page shows historical cleanup volumes, tokens recovered, and sub-table capacity monitoring.
+> 🧹 **Retention**: default 8-day transaction retention (`transactionRetentionDays`; auto cleanup daily at 03:30, and the service keeps resuming until the retention is reached). The Cleanup Report page shows historical cleanup volumes, tokens recovered, and sub-table capacity monitoring.
 
 ---
 

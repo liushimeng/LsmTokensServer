@@ -185,17 +185,22 @@ func GetTimeRangeStatsAll(subTableNum int, days int) ([]TimeRangeStat, error) {
 			stats = append(stats, TimeRangeStat{Date: key, Count: bucketCounts[key]})
 		}
 	} else {
-		spanDays := (spanHours + 23) / 24
-		if spanDays <= 0 {
-			spanDays = 30 // span=0 时按最近 30 天
-		}
-		for i := spanDays - 1; i >= 0; i-- {
-			key := now.AddDate(0, 0, -i).Format(goFmt)
+		// 天桶：从窗口起点所在日补槽（span=0 沿用旧默认窗口：最近 30 天）
+		for _, key := range statsDayKeysOrLegacy(now, days, 30) {
 			stats = append(stats, TimeRangeStat{Date: key, Count: bucketCounts[key]})
 		}
 	}
 
 	return stats, nil
+}
+
+// statsDayKeysOrLegacy 滚动窗口覆盖的日期槽位；span=0（无限制）时沿用历史缺省窗口：
+// 今天向前 defaultDays 天。
+func statsDayKeysOrLegacy(now time.Time, span, defaultDays int) []string {
+	if keys, ok := SpanDayKeys(now, span); ok {
+		return keys
+	}
+	return DayKeysFrom(now, now.AddDate(0, 0, -(defaultDays-1)))
 }
 
 // ============================================================
@@ -258,15 +263,11 @@ func GetTokensRangeStatsAll(subTableNum int, days int) ([]TokensRangeStat, error
 		}
 	}
 
-	// 补齐空槽位（最近 N 天；小时窗口按覆盖天数补槽，span=0 默认 30 天）
-	spanDays := (SpanHours(days) + 23) / 24
-	if spanDays <= 0 {
-		spanDays = 30
-	}
+	// 补齐空槽位：从窗口起点所在日到今天（小时窗口跨零点时为 2 天；span=0 默认 30 天）
 	now := time.Now()
-	stats := make([]TokensRangeStat, 0, spanDays)
-	for i := spanDays - 1; i >= 0; i-- {
-		key := now.AddDate(0, 0, -i).Format("2006-01-02")
+	dayKeys := statsDayKeysOrLegacy(now, days, 30)
+	stats := make([]TokensRangeStat, 0, len(dayKeys))
+	for _, key := range dayKeys {
 		b := buckets[key]
 		if b == nil {
 			stats = append(stats, TokensRangeStat{Date: key})
@@ -732,16 +733,10 @@ func GetHourlyTrendAll(subTableNum int, hours int) (*HourlyTrendResult, error) {
 
 	buckets := make(map[string]*hourlyTrendBucket)
 
-	// scanShardPaged 的 cutoff 用「天」为单位；小时窗口用同等跨度的天数兜底。
-	// hours<=168 → cutoff = now - hours/24 + 1 天（保守向上取整，保证不漏最近一小时）
-	// hours>168  → cutoff = now - hours/24 天
-	daysForFilter := hours / 24
-	if hours%24 != 0 {
-		daysForFilter++ // 向上取整
-	}
-	if daysForFilter < 1 {
-		daysForFilter = 1
-	}
+	// 按精确小时窗口过滤（负值 span = 最近 hours 小时）。旧实现向上取整成整天，
+	// 扫描范围是图表窗口的超集 —— 序列首桶改为窗口起点所在小时后会把起点之前的数据
+	// 也算进首桶（20261126 阶段DI，见 hourlyTrendFilterSpan）。
+	daysForFilter := hourlyTrendFilterSpan(hours)
 
 	for i := 0; i < subTableNum; i++ {
 		tableName := fmt.Sprintf("TAgentHttpTransactionDataItem_%02d", i)
@@ -787,28 +782,36 @@ func GetHourlyTrendAll(subTableNum int, hours int) (*HourlyTrendResult, error) {
 	}, nil
 }
 
+// hourlyTrendFilterSpan 小时趋势窗口在 scanShardPaged 中的过滤 span（负值 = 最近 hours 小时）。
+//
+// 20261126 阶段DI：旧实现把窗口向上取整成整天（ceil(hours/24) 天，单用户单模型口径甚至是
+// hours/24 + 1 天），扫描范围是图表窗口的超集；序列只取整点小时桶、从 now−(hours−1) 小时起，
+// 窗口起点所在小时的片段被丢弃（图行之和 < KPI 总数）。现在序列首桶 = 窗口起点所在的整点
+// 小时（部分桶），扫描必须按精确小时过滤，否则首桶会把窗口起点之前的数据也算进来。
+// hours 已经 normalizeHourlyTrendHours 规范化到 [1, 720]，恰好落在 ClampStatsSpan 的小时下限内。
+func hourlyTrendFilterSpan(hours int) int {
+	return -hours
+}
+
 // buildHourlyTrendPoints 把 buckets map 按时间窗展平成连续桶序列，缺数据填零。
-// span 单位（小时桶 = hours 个，天桶 = ceil(hours/24) 个）。
+//
+// span 单位：
+//   - 小时桶：hours + 1 个 —— 从窗口起点（now − hours 小时）所在的整点小时起，到当前小时止。
+//     首桶只含 [起点, 下个整点) 的片段（扫描按 hourlyTrendFilterSpan 精确过滤）、
+//     末桶是进行中的当前小时；两头都是部分桶，保证「各桶之和 = 窗口内总数」。
+//     20261126 阶段DI 修正：旧实现从 now−(hours−1) 小时起恰好 hours 个桶，窗口起点所在
+//     小时的片段被扫描过滤计入 KPI 总数却不进图表（生产实测「近 1 天」KPI 15628、
+//     趋势图各桶之和 15196；「近 1 小时」在整点过后查询时图表只剩几分钟的数据）。
+//     与 ChatAnalysisTotal 的 time_stats 小时序列（fillHours + 1 桶）口径一致。
+//   - 天桶：ceil(hours/24) 个（防御性降级路径，当前阈值下不可达）。
 func buildHourlyTrendPoints(buckets map[string]*hourlyTrendBucket, hours int, granularity string) []HourlyTrendPoint {
 	now := time.Now()
-	points := make([]HourlyTrendPoint, 0)
-
+	goFmt := "2006-01-02 15:04"
+	var keys []string
 	if granularity == "hour" {
-		startTime := now.Add(-time.Duration(hours-1) * time.Hour).Truncate(time.Hour)
-		goFmt := "2006-01-02 15:04"
+		startTime := now.Add(-time.Duration(hours) * time.Hour).Truncate(time.Hour)
 		for t := startTime; !t.After(now); t = t.Add(time.Hour) {
-			key := t.Format(goFmt)
-			if b, ok := buckets[key]; ok {
-				points = append(points, HourlyTrendPoint{
-					Date:        key,
-					Count:       b.count,
-					TokensInput: b.inTokens,
-					TokensOutput: b.outTokens,
-					TokensTotal: b.allTokens,
-				})
-			} else {
-				points = append(points, HourlyTrendPoint{Date: key})
-			}
+			keys = append(keys, t.Format(goFmt))
 		}
 	} else {
 		spanDays := hours / 24
@@ -818,20 +821,24 @@ func buildHourlyTrendPoints(buckets map[string]*hourlyTrendBucket, hours int, gr
 		if spanDays < 1 {
 			spanDays = 1
 		}
-		goFmt := "2006-01-02"
+		goFmt = "2006-01-02"
 		for i := spanDays - 1; i >= 0; i-- {
-			key := now.AddDate(0, 0, -i).Format(goFmt)
-			if b, ok := buckets[key]; ok {
-				points = append(points, HourlyTrendPoint{
-					Date:        key,
-					Count:       b.count,
-					TokensInput: b.inTokens,
-					TokensOutput: b.outTokens,
-					TokensTotal: b.allTokens,
-				})
-			} else {
-				points = append(points, HourlyTrendPoint{Date: key})
-			}
+			keys = append(keys, now.AddDate(0, 0, -i).Format(goFmt))
+		}
+	}
+
+	points := make([]HourlyTrendPoint, 0, len(keys))
+	for _, key := range keys {
+		if b, ok := buckets[key]; ok {
+			points = append(points, HourlyTrendPoint{
+				Date:         key,
+				Count:        b.count,
+				TokensInput:  b.inTokens,
+				TokensOutput: b.outTokens,
+				TokensTotal:  b.allTokens,
+			})
+		} else {
+			points = append(points, HourlyTrendPoint{Date: key})
 		}
 	}
 	return points

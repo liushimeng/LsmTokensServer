@@ -106,7 +106,7 @@ func TestAgentInfoInterfaceStatsAPI(t *testing.T) {
 
 	insertAgentInfoUsageFixture(t, "alice", "source-a", "claude-cli", 100, 200, 300)
 
-	// days=3 触发日期槽位补全，返回 3 天趋势（含空槽位）
+	// days=3 触发日期槽位补全，返回 4 个自然日的趋势槽位（窗口跨 4 天，含空槽位）
 	req := httptest.NewRequest(http.MethodPost, "/AgentInfoInterface", bytes.NewBufferString(`{"action":"stats","days":3}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -129,9 +129,10 @@ func TestAgentInfoInterfaceStatsAPI(t *testing.T) {
 	if resp.Data.Summary.TotalCallCount != 1 || len(resp.Data.Agents) != 1 || resp.Data.Agents[0].AgentToolName != "claude-cli" {
 		t.Fatalf("unexpected response: %+v", resp.Data)
 	}
-	// trend 应包含 3 个槽位（days 默认 3）
-	if len(resp.Data.Trend) != 3 {
-		t.Fatalf("trend len = %d, want 3", len(resp.Data.Trend))
+	// trend：滚动窗口「近 3 天」的起点落在 3 天前的同一时刻，跨 4 个自然日。
+	// 20261126 起从窗口起点所在日补槽（该日数据计入总数，也必须进序列）→ 4 个日期槽位（含空槽位）
+	if len(resp.Data.Trend) != 4 {
+		t.Fatalf("trend len = %d, want 4（窗口起点所在日 + 3 天）", len(resp.Data.Trend))
 	}
 }
 

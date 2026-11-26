@@ -274,7 +274,7 @@ export OPENAI_API_KEY=<プロキシ API キー>
 |:----------:|:----------:|
 | ![Model Info](docs/screenshots/manager/M06-model-info-full.png) | ![Agent Info](docs/screenshots/manager/M07-agent-info-full.png) |
 
-> 🧹 **データ保持方針**：デフォルトで 15 日間保持。Cleanup Report 画面で過去の削除量・回収トークン量・サブテーブル容量を監視できます。
+> 🧹 **データ保持方針**：デフォルトで取引明細を 8 日間保持（`transactionRetentionDays`、毎日 03:30 に自動削除。削除が完了しない場合は保持期間に達するまで自動再開）。Cleanup Report 画面で過去の削除量・回収トークン量・サブテーブル容量を監視できます。
 
 ---
 

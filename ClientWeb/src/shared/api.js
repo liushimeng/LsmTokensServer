@@ -10,7 +10,7 @@
 //   - 错误改为 ApiError + code 字段，调用方按 code 渲染 EmptyState / 重试按钮。
 //   - 写操作保留原 post 接口；调用方如需自动重试请改用 shared/retry.js 的 retryGet（仅 GET）。
 
-import { timeoutFor, DEFAULT_TIMEOUT_MS } from './timeoutFor'
+import { timeoutFor, DEFAULT_TIMEOUT_MS } from './timeoutFor.js' // 显式 .js：node 直跑的自检脚本（auth.test.js）走原生 ESM 解析，需要扩展名
 
 export class ApiError extends Error {
   constructor(code, message, data) {

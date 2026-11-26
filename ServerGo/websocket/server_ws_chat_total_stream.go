@@ -109,6 +109,9 @@ type chatStatsAggregator struct {
 	days       int
 	timeIsHour bool
 	timeFmt    string
+	// cutoff 扫描实际使用的时间过滤起点（streamChatStats 写入；0 = 未开始扫描 / 无限制）。
+	// 按天序列的槽位必须与它对齐，见 dayKeys。
+	cutoff time.Time
 
 	// 全局计数（KPI / tokens_summary）
 	totalCalls   int64
@@ -217,7 +220,7 @@ func (a *chatStatsAggregator) addRow(r *streamScanRow) {
 	a.totalElapsed += r.ElapsedMs
 
 	// time_stats 桶
-	a.timeBuckets[r.CreatedAt.Format(a.timeFmt)]++
+	a.timeBuckets[a.timeBucketKey(r.CreatedAt)]++
 
 	// trend / tokens 天桶
 	dayKey := r.CreatedAt.Format("2006-01-02")
@@ -324,6 +327,45 @@ func (a *chatStatsAggregator) addRow(r *streamScanRow) {
 	}
 }
 
+// dayKeys 当日序列的日期槽位（升序，末位为今天），供 trend_chart / tokens_summary /
+// 天粒度 time_stats 补空槽。
+//
+// 20261126 阶段DI 修正：旧实现固定「今天向前 displayDays() 天」，而扫描按
+// cutoff = now − N×24h 过滤 —— 窗口起点所在的那个自然日只有后半段在窗口内，它的数据
+// 计入了 total_calls / active_days，却不进任何按天序列，表格各行之和 < KPI 总数。
+// 小时档跨零点时更明显（「近 12 小时」在 09:00 查询：窗口从昨天 21:00 起，趋势只有今天 1 行）。
+// 现统一从 cutoff 所在日补槽（未扫描时按 now − span 推算；span=0 沿用最近 30 天）。
+func (a *chatStatsAggregator) dayKeys() []string {
+	now := time.Now()
+	if a.days == 0 {
+		return modelsdb.DayKeysFrom(now, now.AddDate(0, 0, -29))
+	}
+	if !a.cutoff.IsZero() {
+		return modelsdb.DayKeysFrom(now, a.cutoff)
+	}
+	if keys, ok := modelsdb.SpanDayKeys(now, a.days); ok {
+		return keys
+	}
+	return modelsdb.DayKeysFrom(now, now)
+}
+
+// timeBucketKey time_stats 的时间桶键。
+//
+// 20261126 阶段DI 修正：小时粒度必须先截断到整点再格式化。timeFmt 含分钟
+// （"2006-01-02 15:04"），直接 Format 得到的键带记录的真实分钟（如 "11-25 10:13"），
+// 而 snapshotTimeStats 补槽用的是整点键（"11-25 10:00"），两者对不上 —— 只有恰好落在
+// 整分的记录才被统计。生产实测「近 5 天」KPI 59800 次调用，时间分布各桶之和只有 1011
+// （全是每小时整分的连通性探测记录）。models 层 20260923 已用 statsTimeBucketKey 修过
+// 同一问题（HTTP fallback 路径正确），本 WebSocket 主路径当时漏改。
+// 保留期 15 天时常用档位 ≥8 天走天粒度（键不含分钟，不受影响）；收紧到 8 天后 10 档里
+// 有 8 档是小时粒度，该缺陷暴露面骤增。
+func (a *chatStatsAggregator) timeBucketKey(ts time.Time) string {
+	if a.timeIsHour {
+		ts = ts.Truncate(time.Hour)
+	}
+	return ts.Format(a.timeFmt)
+}
+
 // ---- 快照函数：任意时刻把当前累计状态转成各 stage 的数据形状 ----
 
 // snapshotKPI KPI 卡（与 lsmBuildChatStatsKPI 输出形状一致）
@@ -360,12 +402,7 @@ func (a *chatStatsAggregator) snapshotTimeStats() []models.TimeRangeStat {
 			stats = append(stats, models.TimeRangeStat{Date: key, Count: a.timeBuckets[key]})
 		}
 	} else {
-		spanDays := a.displayDays()
-		if spanDays <= 0 {
-			spanDays = 30
-		}
-		for i := spanDays - 1; i >= 0; i-- {
-			key := now.AddDate(0, 0, -i).Format(a.timeFmt)
+		for _, key := range a.dayKeys() {
 			stats = append(stats, models.TimeRangeStat{Date: key, Count: a.timeBuckets[key]})
 		}
 	}
@@ -394,14 +431,9 @@ func (a *chatStatsAggregator) snapshotTokensSummary() map[string]interface{} {
 
 // snapshotDaily 补齐天槽位的通用 helper
 func (a *chatStatsAggregator) snapshotDaily(conv func(*dayBucket, string) models.TokensRangeStat) []models.TokensRangeStat {
-	spanDays := a.displayDays()
-	if spanDays <= 0 {
-		spanDays = 30
-	}
-	now := time.Now()
-	out := make([]models.TokensRangeStat, 0, spanDays)
-	for i := spanDays - 1; i >= 0; i-- {
-		key := now.AddDate(0, 0, -i).Format("2006-01-02")
+	dayKeys := a.dayKeys()
+	out := make([]models.TokensRangeStat, 0, len(dayKeys))
+	for _, key := range dayKeys {
 		d := a.dayBuckets[key]
 		if d == nil {
 			out = append(out, models.TokensRangeStat{Date: key})
@@ -414,14 +446,9 @@ func (a *chatStatsAggregator) snapshotDaily(conv func(*dayBucket, string) models
 
 // snapshotTrend 时序折线（models.DailyStat，补齐天槽位）
 func (a *chatStatsAggregator) snapshotTrend() []models.DailyStat {
-	spanDays := a.displayDays()
-	if spanDays <= 0 {
-		spanDays = 30
-	}
-	now := time.Now()
-	out := make([]models.DailyStat, 0, spanDays)
-	for i := spanDays - 1; i >= 0; i-- {
-		key := now.AddDate(0, 0, -i).Format("2006-01-02")
+	dayKeys := a.dayKeys()
+	out := make([]models.DailyStat, 0, len(dayKeys))
+	for _, key := range dayKeys {
 		d := a.dayBuckets[key]
 		if d == nil {
 			out = append(out, models.DailyStat{Date: key})
@@ -633,6 +660,9 @@ func streamChatStats(
 	filterTime := false
 	if agg.days != 0 {
 		cutoff, filterTime = modelsdb.SpanCutoffTime(agg.days)
+		// 记录实际过滤起点：按天序列的槽位从它所在日开始（见 dayKeys），
+		// 保证序列覆盖范围与扫描过滤范围一致
+		agg.cutoff = cutoff
 	}
 
 	// v2.0.68 校正：用户端模式下 userName 取自 claims，不能从 URL 拿（用户端永远携带）。
