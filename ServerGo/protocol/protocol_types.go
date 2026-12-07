@@ -168,6 +168,8 @@ type AnthropicContentBlock struct {
 	// thinking 块
 	Thinking  string `json:"thinking,omitempty"`
 	Signature string `json:"signature,omitempty"`
+	// mcp_tool_use 块（源站内置服务端 MCP 工具，20261207 阶段DJ）：id/name/input 复用上方 tool_use 字段
+	ServerName string `json:"server_name,omitempty"`
 }
 
 // AnthropicTool Anthropic 工具定义

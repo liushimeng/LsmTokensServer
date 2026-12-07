@@ -365,6 +365,8 @@ func forwardWithRetry(
 	// 重试循环会反复打在同一源站上（如 402 余额不足时永远切不走）。
 	triedEndpoints := make(map[uint64]bool)
 
+	// attemptLoop 供「同源站降级重试」内层循环在换源时直接进入下一轮外层循环（20261207 阶段DJ）
+attemptLoop:
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		// 选择目标源站（排除本次请求内已失败的源站）
 		var selectedID uint64
@@ -444,6 +446,28 @@ func forwardWithRetry(
 		// 替换模型名称
 		newBodyBytes := replaceModelInBody(bodyBytes, reqModelName, dstEndpoint.ModelName)
 
+		// 20261207 阶段DJ：源站内容块兼容（仅 Anthropic 协议直连）。
+		// 对话历史可能带有别的源站写入的专属内容块（如智谱的 mcp_tool_use / mcp_tool_result），
+		// 会话故障转移到不认识它的源站（如 MiniMax）时会稳定拿到 400 且不触发故障转移。
+		//   - 主动式：该源站已「记住」拒绝 MCP 块 → 首次发送前就降级为 text，不再先吃一次 4xx；
+		//   - 反应式：见下方内层循环（源站 4xx 点名 MCP 块类型 → 原站降级重试一次）。
+		mcpDowngradeApplicable := mcpBlockDowngradeApplicable(protocolType, endpointAlgorithmType) &&
+			protocol.AnthropicRequestHasMCPContentBlocks(newBodyBytes)
+		downgradedProactively := false
+		if mcpDowngradeApplicable && endpointRejectsMCPContentBlocks(selectedID) {
+			downgraded, count, err := protocol.DowngradeAnthropicMCPContentBlocks(newBodyBytes)
+			switch {
+			case err != nil:
+				logger.Printf("[PROXY] MCP content block downgrade failed for endpointID=%d: %v (forward as-is)", selectedID, err)
+			case count > 0:
+				newBodyBytes = downgraded
+				downgradedProactively = true
+				logger.Printf("[PROXY] endpointID=%d is known to reject MCP content blocks, downgraded %d block(s) to text before forwarding", selectedID, count)
+			}
+		}
+		// 尚未降级且请求里带 MCP 块字样时，才允许根据源站响应做一次原站降级重试
+		retryWithMCPDowngrade := mcpDowngradeApplicable && !downgradedProactively
+
 		// 拼接目标 URL；协议转换器需要同步改写 API 路径，避免只转换 Body/Header 但仍转发到源协议路径。
 		targetURL, err := buildProtocolAwareTargetURL(dstEndpoint.URLAddress, relativePath, r.URL.RawQuery, protocolType, dstEndpoint.ProtocolType, endpointAlgorithmType)
 		if err != nil {
@@ -453,54 +477,73 @@ func forwardWithRetry(
 			continue
 		}
 
-		// 创建转发请求
-		proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(newBodyBytes))
-		if err != nil {
-			logger.Printf("[PROXY] Failed to create proxy request: %v", err)
-			lastErr = err
-			noteFailure(selectedID)
-			continue
-		}
+		srcReqHeadersText := formatRawHeaders(r.Header)
+		attemptLabel := fmt.Sprintf("Attempt %d/%d", attempt+1, maxRetries)
 
-		// 复制安全请求头，丢弃 hop-by-hop、伪造转发链、Cookie 和客户端密钥头。
-		copySafeProxyRequestHeaders(proxyReq.Header, r.Header, getProxyClientIP(r), protocolType)
-		proxyReq.Header.Set("Authorization", "Bearer "+dstEndpoint.APIKey)
-		if endpointAlgorithmType == modelsdb.DstEndPointAlgorithmType_ProtocolConverter {
-			convertedBody, convertedHeaders, err := convertProxyRequest(newBodyBytes, proxyReq.Header, protocolType, dstEndpoint.ProtocolType)
+		// 同一源站最多发送两次：原始请求体 →（源站拒绝 MCP 内容块时）降级后的请求体
+		var resp *http.Response
+		var proxyReqHeadersText string
+		for {
+			// 创建转发请求
+			proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(newBodyBytes))
 			if err != nil {
-				logger.Printf("[PROXY] Request protocol conversion failed for endpointID=%d: %v", selectedID, err)
+				logger.Printf("[PROXY] Failed to create proxy request: %v", err)
 				lastErr = err
 				noteFailure(selectedID)
-				continue
+				continue attemptLoop
 			}
-			newBodyBytes = convertedBody
-			proxyReq.Body = io.NopCloser(bytes.NewReader(newBodyBytes))
-			proxyReq.Header = convertedHeaders
+
+			// 复制安全请求头，丢弃 hop-by-hop、伪造转发链、Cookie 和客户端密钥头。
+			copySafeProxyRequestHeaders(proxyReq.Header, r.Header, getProxyClientIP(r), protocolType)
 			proxyReq.Header.Set("Authorization", "Bearer "+dstEndpoint.APIKey)
-		}
-		proxyReq.ContentLength = int64(len(newBodyBytes))
-		proxyReq.Header.Set("Content-Length", strconv.Itoa(len(newBodyBytes)))
-		proxyReqHeadersText := formatRawHeaders(proxyReq.Header)
-		srcReqHeadersText := formatRawHeaders(r.Header)
+			if endpointAlgorithmType == modelsdb.DstEndPointAlgorithmType_ProtocolConverter {
+				convertedBody, convertedHeaders, err := convertProxyRequest(newBodyBytes, proxyReq.Header, protocolType, dstEndpoint.ProtocolType)
+				if err != nil {
+					logger.Printf("[PROXY] Request protocol conversion failed for endpointID=%d: %v", selectedID, err)
+					lastErr = err
+					noteFailure(selectedID)
+					continue attemptLoop
+				}
+				newBodyBytes = convertedBody
+				proxyReq.Body = io.NopCloser(bytes.NewReader(newBodyBytes))
+				proxyReq.Header = convertedHeaders
+				proxyReq.Header.Set("Authorization", "Bearer "+dstEndpoint.APIKey)
+			}
+			proxyReq.ContentLength = int64(len(newBodyBytes))
+			proxyReq.Header.Set("Content-Length", strconv.Itoa(len(newBodyBytes)))
+			proxyReqHeadersText = formatRawHeaders(proxyReq.Header)
 
-		logger.Printf("[PROXY] Attempt %d/%d: forwarding to endpointID=%d (%s), endpointAlgorithm=%d", attempt+1, maxRetries, selectedID, dstEndpoint.URLAddress, endpointAlgorithmType)
+			logger.Printf("[PROXY] %s: forwarding to endpointID=%d (%s), endpointAlgorithm=%d", attemptLabel, selectedID, dstEndpoint.URLAddress, endpointAlgorithmType)
 
-		// 转发请求
-		resp, err := sharedHTTPClient.Do(proxyReq)
-		if err != nil {
-			logger.Printf("[PROXY] Forward failed for endpointID=%d: %v", selectedID, err)
-			lastErr = err
-			noteFailure(selectedID)
-			continue
-		}
+			// 转发请求
+			resp, err = sharedHTTPClient.Do(proxyReq)
+			if err != nil {
+				logger.Printf("[PROXY] Forward failed for endpointID=%d: %v", selectedID, err)
+				lastErr = err
+				noteFailure(selectedID)
+				continue attemptLoop
+			}
 
-		// 检查是否需要故障转移（仅在收到响应头后、开始透传数据前）
-		if modelsdb.IsFailoverError(resp.StatusCode, nil) {
-			logger.Printf("[PROXY] Failover error %d from endpointID=%d, will retry next", resp.StatusCode, selectedID)
-			resp.Body.Close()
-			lastErr = fmt.Errorf("endpoint %d returned status %d", selectedID, resp.StatusCode)
-			noteFailure(selectedID)
-			continue
+			// 检查是否需要故障转移（仅在收到响应头后、开始透传数据前）
+			if modelsdb.IsFailoverError(resp.StatusCode, nil) {
+				logger.Printf("[PROXY] Failover error %d from endpointID=%d, will retry next", resp.StatusCode, selectedID)
+				resp.Body.Close()
+				lastErr = fmt.Errorf("endpoint %d returned status %d", selectedID, resp.StatusCode)
+				noteFailure(selectedID)
+				continue attemptLoop
+			}
+
+			// 20261207 阶段DJ：源站 4xx 点名拒绝 MCP 内容块 → 记住该能力，降级后在同一源站重试一次。
+			// 不换源、不计源站失败（源站本身是健康的，只是不认识别的源站写入的块类型）。
+			if retryWithMCPDowngrade {
+				retryWithMCPDowngrade = false
+				if retryBody, count := downgradeBodyForRejectedMCPBlocks(resp, newBodyBytes, selectedID); count > 0 {
+					newBodyBytes = retryBody
+					attemptLabel = fmt.Sprintf("Attempt %d/%d (retry, %d MCP content block(s) downgraded)", attempt+1, maxRetries, count)
+					continue
+				}
+			}
+			break
 		}
 
 		// 请求成功

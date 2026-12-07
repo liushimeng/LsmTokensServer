@@ -187,6 +187,15 @@ func convertAnthropicContentBlocksToOpenAI(role string, blocks []AnthropicConten
 				textParts = append(textParts, block.Thinking)
 			}
 
+		case AnthropicBlockTypeMCPToolUse:
+			// 20261207 阶段DJ：源站内置服务端 MCP 工具的调用块 → 文本。
+			// 此前落入 default 分支被静默丢弃（块上没有 text 字段）。
+			textParts = append(textParts, mcpToolUseBlockText(block.ServerName, block.Name, block.ID, block.Input))
+
+		case AnthropicBlockTypeMCPToolResult:
+			// 20261207 阶段DJ：同上，结果块（如 webReader 读回的网页全文）→ 文本，避免正文凭空消失
+			textParts = append(textParts, mcpToolResultBlockText(block.ToolUseID, block.IsError, block.Content))
+
 		default:
 			// 未知类型，尝试提取文本
 			if block.Text != "" {

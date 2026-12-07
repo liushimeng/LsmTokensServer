@@ -83,11 +83,13 @@
 |------|----------|----------|
 | [`server_http_ai_proxy.go`](server_http_ai_proxy.go) | AI 统一代理引擎：API Key 认证、模型替换、SSE 透传、协议转换触发 | `StartAIProxyService`, `handleAIProxyRequest` |
 | [`server_http_ai_proxy_session.go`](server_http_ai_proxy_session.go) | v2.0.80 阶段DE：请求会话统一解析（原生识别 → 服务端合成 → 占位，路由与落库共用一次解析） | `resolveRequestSession`, `UnknownSessionID`, `sessionResolution` |
+| [`server_http_ai_proxy_block_compat.go`](server_http_ai_proxy_block_compat.go) | 20261207 阶段DJ：源站内容块兼容——按源站 ID 记忆「拒绝 MCP 内容块」（1 小时）、探测源站 4xx 错误体并原样复位；对话历史里智谱写入的 mcp_tool_use / mcp_tool_result 被 MiniMax 400 拒绝时，降级为 text 后同源站重试 | `endpointRejectsMCPContentBlocks`, `mcpBlockDowngradeApplicable`, `downgradeBodyForRejectedMCPBlocks` |
 | [`server_http_agent_proxy.go`](server_http_agent_proxy.go) | 代理基础设施：端口检查与服务启停 | `StopAIProxyService` |
 | [`server_http_ai_proxy_security.go`](server_http_ai_proxy_security.go) | 代理层安全辅助（路径校验等） | — |
 | [`protocol_converter.go`](protocol_converter.go) | 协议转换分析器：结构/字段转换率 + 统一入口 | `ConvertProtocolRequestBody`, `CalculateConversionMetricsForSection` |
 | [`protocol_openai_to_anthropic.go`](protocol_openai_to_anthropic.go) | OpenAI → Anthropic 请求/响应转换 | `ConvertOpenAIToAnthropicRequest/Response` |
 | [`protocol_anthropic_to_openai.go`](protocol_anthropic_to_openai.go) | Anthropic → OpenAI 请求/响应转换 | `ConvertAnthropicToOpenAIRequest/Response` |
+| [`anthropic_mcp_block_compat.go`](anthropic_mcp_block_compat.go) | 20261207 阶段DJ：源站专属 MCP 内容块降级（字节级预检 / 降级为 text 块 / 从源站错误体识别被拒的块类型）；只改写命中的内容块，数值字面量与转义原样保留 | `AnthropicRequestHasMCPContentBlocks`, `DowngradeAnthropicMCPContentBlocks`, `MCPContentBlockTypesInUpstreamError` |
 | [`agent_algorithm.go`](agent_algorithm.go) | 算法策略类型定义与说明 | `GetAlgorithmName` |
 | [`agent_algorithm_stable.go`](agent_algorithm_stable.go) | 稳定型算法：滚动切换 + 连续 3 次错误转移 | `StableAlgorithmSelector` |
 | [`agent_algorithm_economic.go`](agent_algorithm_economic.go) | 经济型算法：Session 级别负载均衡 + livePool 消费语义 + 确定性哈希；v2.0.80 阶段DE：合成 Session 三重轮换（空闲 15min / 存活 20min / 连续 120 次）+ OpenAI 协议全量合成 | `EconomicAlgorithmSelector`, `SyncEconomicRouteEndpoints`, `hashSessionToEndpoint`, `GetOrSynthesizeSessionID`, `ShouldSynthesizeSession`, `GetSyntheticSessionMaxLifetime/MaxRequests` |
