@@ -8,6 +8,7 @@ export default function ManagerLogin() {
   const { t } = useI18n()
   const [captchaId, setCaptchaId] = useState('')
   const [captchaUrl, setCaptchaUrl] = useState('')
+  const [captchaToken, setCaptchaToken] = useState('') // 阶段DK：验证码客户端绑定 token
   const [userName, setUserName] = useState('')
   const [password, setPassword] = useState('')
   const [captchaCode, setCaptchaCode] = useState('')
@@ -18,7 +19,11 @@ export default function ManagerLogin() {
   const refreshCaptcha = async () => {
     try {
       const d = await get('CaptchaGenerate')
-      if (d.success) { setCaptchaId(d.captcha_id); setCaptchaUrl(d.image_url) }
+      if (d.success) {
+        setCaptchaId(d.captcha_id)
+        setCaptchaUrl(d.image_url)
+        setCaptchaToken(d.captcha_token || '') // 阶段DK：提交时携带，服务端做客户端绑定校验
+      }
     } catch { /* 忽略 */ }
   }
 
@@ -33,6 +38,7 @@ export default function ManagerLogin() {
       const d = await post('ManagerLoginInterface', {
         user_name: userName, password,
         captcha_id: captchaId, captcha_code: captchaCode,
+        captcha_token: captchaToken, // 阶段DK：验证码客户端绑定
       })
       if (d.success) {
         window.location.href = baseUrl() + 'Home'

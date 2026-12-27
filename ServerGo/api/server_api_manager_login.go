@@ -48,10 +48,11 @@ func managerLoginInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		UserName    string `json:"user_name"`
-		Password    string `json:"password"`
-		CaptchaID   string `json:"captcha_id"`
-		CaptchaCode string `json:"captcha_code"`
+		UserName     string `json:"user_name"`
+		Password     string `json:"password"`
+		CaptchaID    string `json:"captcha_id"`
+		CaptchaCode  string `json:"captcha_code"`
+		CaptchaToken string `json:"captcha_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		json.NewEncoder(w).Encode(userLoginResp{Success: false, Message: "请求解析失败"})
@@ -59,9 +60,23 @@ func managerLoginInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := getClientIP(r)
+	// 阶段DK：管理端账号维度锁定 key（单管理员账号，key 用真实用户名，非用户可控输入，无枚举）。
+	// 与用户端「IP 维度 + 账号维度」双维度锁定对齐——trustProxyHeaders=true 时轮换 XFF 无法绕过账号维度。
+	managerAccountKey := ""
+	if config.G != nil && config.G.Security.ManagerUserName != "" {
+		managerAccountKey = "manager:account:" + config.G.Security.ManagerUserName
+	}
+
+	// 检查是否被锁定（IP 维度 + 账号维度，任一命中即拒绝）
 	if err := checkLoginAttempt("manager:" + clientIP); err != nil {
 		json.NewEncoder(w).Encode(userLoginResp{Success: false, Message: err.Error()})
 		return
+	}
+	if managerAccountKey != "" {
+		if err := checkLoginAttempt(managerAccountKey); err != nil {
+			json.NewEncoder(w).Encode(userLoginResp{Success: false, Message: err.Error()})
+			return
+		}
 	}
 
 	// 凭证未配置：默认全拒绝并告警（日志每分钟最多提示一次由调用频度自然限制）
@@ -79,6 +94,13 @@ func managerLoginInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 阶段DK：验证码客户端绑定 token 校验（增强式——仅当请求携带时校验，兼容旧客户端/API）。
+	// 与用户端登录对齐，防止验证码 ID 被跨客户端/打码平台复用。
+	if !verifyCaptchaToken(req.CaptchaID, req.CaptchaToken, r) {
+		json.NewEncoder(w).Encode(userLoginResp{Success: false, Message: "验证码已失效，请刷新重试"})
+		return
+	}
+
 	if req.CaptchaID == "" || req.CaptchaCode == "" || !captcha.VerifyString(req.CaptchaID, req.CaptchaCode) {
 		// 阶段BQ：验证码错误不再计入防爆破锁定（同用户端）——验证码本身即防机器手段，
 		// 肉眼输错不应触发 IP 锁定把正常管理员锁死。
@@ -90,6 +112,11 @@ func managerLoginInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 	if !subtleConstantTimeEq(strings.TrimSpace(req.UserName), config.G.Security.ManagerUserName) ||
 		!subtleConstantTimeEq(req.Password, config.G.Security.ManagerPassword) {
 		recordLoginFailure("manager:" + clientIP)
+		if managerAccountKey != "" {
+			recordLoginFailure(managerAccountKey)
+		}
+		// 阶段DK：恒定延迟消除时序侧信道并增加暴力破解成本（与用户端登录对齐）。
+		loginFailureDelay()
 		logger.LogUserAction("MANAGER_LOGIN_FAIL", strings.TrimSpace(req.UserName), fmt.Sprintf("IP=%s", clientIP))
 		json.NewEncoder(w).Encode(userLoginResp{Success: false, Message: "用户名或密码错误"})
 		return
@@ -122,6 +149,9 @@ func managerLoginInterfaceHandle(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   managerTokenDuration,
 	})
 	clearLoginAttempt("manager:" + clientIP)
+	if managerAccountKey != "" {
+		clearLoginAttempt(managerAccountKey)
+	}
 	logger.LogUserAction("MANAGER_LOGIN", claims.ManagerName, fmt.Sprintf("IP=%s", clientIP))
 	json.NewEncoder(w).Encode(userLoginResp{Success: true, Message: "登录成功"})
 }
