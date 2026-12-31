@@ -78,6 +78,8 @@ func RegisterManagerAPIRoutes(mux *http.ServeMux) {
 
 	// v2.0.47: 过期数据清理报告
 	mux.HandleFunc("/CleanupReportInterface", cleanupReportInterfaceHandle)
+	// 阶段DL: 交易分表碎片优化（表重建，仅管理端注册，受 ManagerAuthMiddleware 保护）
+	mux.HandleFunc("/TransactionOptimizeInterface", transactionOptimizeInterfaceHandle)
 
 	// 协议转换分析器（管理端 7 条）
 	mux.HandleFunc("/ProtocolConvertAnalyzerStatus", protocolConvertAnalyzerStatusInterface)

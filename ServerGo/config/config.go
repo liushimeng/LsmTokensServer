@@ -65,6 +65,19 @@ const (
 	//    50 行 ≈  22MB ✅ 留足余量
 	// 仍可通过 LSM_CLEANUP_BATCH_SIZE 环境变量覆盖（大内存实例可调高）。
 	DEFAULT_CLEANUP_BATCH_SIZE = 50
+	// 阶段DL: 交易分表自动碎片回收（表重建优化）默认参数
+	// 背景：2026-12-31 生产实测 lsmDB 有效数据仅 53.95GB，但因历史峰值删除留下的
+	// DATA_FREE 空洞达 321GB（.ibd 只增不减）。仅靠 DELETE 内部复用无法回收历史峰值。
+	// 默认阈值刻意保守：空洞 ≥4GB 且占比 ≥30%、单表成功后冷却 72h、每次最多重建 1 张，
+	// 且只在 02:00–07:00 低峰窗口 + 磁盘剩余空间充足时执行（详见方案文档 20261231）。
+	DEFAULT_TRANSACTION_OPTIMIZE_MIN_FREE_GB             = 4
+	DEFAULT_TRANSACTION_OPTIMIZE_MIN_FREE_RATIO_PCT      = 30
+	DEFAULT_TRANSACTION_OPTIMIZE_COOLDOWN_HOURS          = 72
+	DEFAULT_TRANSACTION_OPTIMIZE_MAX_PER_RUN             = 1
+	DEFAULT_TRANSACTION_OPTIMIZE_MIN_DISK_FREE_GB        = 20
+	DEFAULT_TRANSACTION_OPTIMIZE_WINDOW_START_HOUR       = 2
+	DEFAULT_TRANSACTION_OPTIMIZE_WINDOW_END_HOUR         = 7
+	DEFAULT_TRANSACTION_OPTIMIZE_TIMEOUT_MINUTES         = 90
 	// v2.0.4: OpenClaw AI 爬取默认配置
 	DEFAULT_OPENCLAW_URL           = "http://127.0.0.1:18789/v1/chat/completions"
 	DEFAULT_OPENCLAW_API_KEY       = "" // 脱敏删除
@@ -189,6 +202,16 @@ type LsmTokensServerConfig struct {
 	OpenClawUserPromptTemplate string `json:"openClawUserPromptTemplate,omitempty"` // 用户提示词模板（含 XXXXXXXXX 占位符）
 	// v2.0.47: 过期数据保留天数（浏览记录保留 N 天；0 = 禁用自动清理）
 	TransactionRetentionDays int `json:"transactionRetentionDays"` // 默认 8 天，上限 3650 天（≈10 年）；显式 0 必须持久化
+	// 阶段DL: 交易分表自动碎片回收（表重建优化）
+	TransactionOptimizeEnabled         bool `json:"transactionOptimizeEnabled"`         // 默认 true（依附于数据清理服务生命周期）
+	TransactionOptimizeMinFreeGB       int  `json:"transactionOptimizeMinFreeGB"`       // 空洞字节阈值，默认 4GB
+	TransactionOptimizeMinFreeRatioPct int  `json:"transactionOptimizeMinFreeRatioPct"` // 空洞占比阈值（%），默认 30
+	TransactionOptimizeCooldownHours   int  `json:"transactionOptimizeCooldownHours"`   // 单表成功冷却小时数，默认 72
+	TransactionOptimizeMaxPerRun       int  `json:"transactionOptimizeMaxPerRun"`       // 每轮自动调度最多重建表数，默认 1
+	TransactionOptimizeMinDiskFreeGB   int  `json:"transactionOptimizeMinDiskFreeGB"`   // 重建后磁盘至少剩余 GB，默认 20
+	TransactionOptimizeWindowStartHour int  `json:"transactionOptimizeWindowStartHour"` // 低峰窗口起始小时（0-23），默认 2
+	TransactionOptimizeWindowEndHour   int  `json:"transactionOptimizeWindowEndHour"`   // 低峰窗口结束小时（0-23，左闭右开），默认 7
+	TransactionOptimizeTimeoutMinutes  int  `json:"transactionOptimizeTimeoutMinutes"`  // 单表重建超时分钟数，默认 90
 	// v2.0.76 阶段BD: Agent 合成 Session ID 空闲超时（分钟）。
 	// 同一 userName+modelName 维度超过该时长无请求时，合成 Session 自动过期，
 	// 下次请求生成新的 self_generate_* Session（对话级轮换）。默认 15，上限 1440（24 小时）。
@@ -301,6 +324,16 @@ type rawLsmTokensServerConfig struct {
 	Security                   SecurityConfig `json:"security,omitempty"`
 	// v2.0.47: 过期数据保留天数（向后兼容：旧配置无该字段时，由 LoadConfig 直接启用默认值 DEFAULT_TRANSACTION_RETENTION_DAYS）
 	TransactionRetentionDays int `json:"transactionRetentionDays,omitempty"`
+	// 阶段DL: 交易分表自动碎片回收（旧配置缺失时默认启用）
+	TransactionOptimizeEnabled         bool `json:"transactionOptimizeEnabled,omitempty"`
+	TransactionOptimizeMinFreeGB       int  `json:"transactionOptimizeMinFreeGB,omitempty"`
+	TransactionOptimizeMinFreeRatioPct int  `json:"transactionOptimizeMinFreeRatioPct,omitempty"`
+	TransactionOptimizeCooldownHours   int  `json:"transactionOptimizeCooldownHours,omitempty"`
+	TransactionOptimizeMaxPerRun       int  `json:"transactionOptimizeMaxPerRun,omitempty"`
+	TransactionOptimizeMinDiskFreeGB   int  `json:"transactionOptimizeMinDiskFreeGB,omitempty"`
+	TransactionOptimizeWindowStartHour int  `json:"transactionOptimizeWindowStartHour,omitempty"`
+	TransactionOptimizeWindowEndHour   int  `json:"transactionOptimizeWindowEndHour,omitempty"`
+	TransactionOptimizeTimeoutMinutes  int  `json:"transactionOptimizeTimeoutMinutes,omitempty"`
 	// v2.0.76 阶段BD: Agent 合成 Session 空闲超时（分钟）；旧配置缺失时由 validateAndFixConfig 修复为默认 15
 	AgentSessionIdleTimeoutMinutes int `json:"agentSessionIdleTimeoutMinutes,omitempty"`
 	// v2.0.80 阶段DE: 合成 Session 绝对最长存活时长（分钟）；旧配置缺失时修复为默认 20
@@ -406,6 +439,16 @@ func getDefaultConfig() *LsmTokensServerConfig {
 		// v2.0.47: 过期数据保留天数默认值 8 天（v2.0.61 从 70 调整为 60；v2.0.62 从 60 调整为 45；
 		// v2.0.63 从 45 调整为 32；20261125 从 32 调整为 8）
 		TransactionRetentionDays: DEFAULT_TRANSACTION_RETENTION_DAYS,
+		// 阶段DL: 交易分表自动碎片回收默认值
+		TransactionOptimizeEnabled:         true,
+		TransactionOptimizeMinFreeGB:       DEFAULT_TRANSACTION_OPTIMIZE_MIN_FREE_GB,
+		TransactionOptimizeMinFreeRatioPct: DEFAULT_TRANSACTION_OPTIMIZE_MIN_FREE_RATIO_PCT,
+		TransactionOptimizeCooldownHours:   DEFAULT_TRANSACTION_OPTIMIZE_COOLDOWN_HOURS,
+		TransactionOptimizeMaxPerRun:       DEFAULT_TRANSACTION_OPTIMIZE_MAX_PER_RUN,
+		TransactionOptimizeMinDiskFreeGB:   DEFAULT_TRANSACTION_OPTIMIZE_MIN_DISK_FREE_GB,
+		TransactionOptimizeWindowStartHour: DEFAULT_TRANSACTION_OPTIMIZE_WINDOW_START_HOUR,
+		TransactionOptimizeWindowEndHour:   DEFAULT_TRANSACTION_OPTIMIZE_WINDOW_END_HOUR,
+		TransactionOptimizeTimeoutMinutes:  DEFAULT_TRANSACTION_OPTIMIZE_TIMEOUT_MINUTES,
 		// v2.0.76 阶段BD: Agent 合成 Session 空闲超时默认 15 分钟（与历史硬编码 EconomicSyntheticSessionTTL 一致）
 		AgentSessionIdleTimeoutMinutes: DEFAULT_AGENT_SESSION_IDLE_TIMEOUT_MINUTES,
 		// v2.0.80 阶段DE: 合成 Session 轮换默认值（最长存活 20 分钟 / 最多 120 次连续请求）
@@ -828,6 +871,40 @@ func validateAndFixConfig(cfg *LsmTokensServerConfig) bool {
 		fixed = true
 	}
 
+	// 阶段DL: 交易分表自动碎片回收参数校验（越界回退默认值）
+	if cfg.TransactionOptimizeMinFreeGB < 1 || cfg.TransactionOptimizeMinFreeGB > 100000 {
+		cfg.TransactionOptimizeMinFreeGB = defaults.TransactionOptimizeMinFreeGB
+		fixed = true
+	}
+	if cfg.TransactionOptimizeMinFreeRatioPct < 1 || cfg.TransactionOptimizeMinFreeRatioPct > 95 {
+		cfg.TransactionOptimizeMinFreeRatioPct = defaults.TransactionOptimizeMinFreeRatioPct
+		fixed = true
+	}
+	if cfg.TransactionOptimizeCooldownHours < 1 || cfg.TransactionOptimizeCooldownHours > 8760 {
+		cfg.TransactionOptimizeCooldownHours = defaults.TransactionOptimizeCooldownHours
+		fixed = true
+	}
+	if cfg.TransactionOptimizeMaxPerRun < 1 || cfg.TransactionOptimizeMaxPerRun > 8 {
+		cfg.TransactionOptimizeMaxPerRun = defaults.TransactionOptimizeMaxPerRun
+		fixed = true
+	}
+	if cfg.TransactionOptimizeMinDiskFreeGB < 1 || cfg.TransactionOptimizeMinDiskFreeGB > 100000 {
+		cfg.TransactionOptimizeMinDiskFreeGB = defaults.TransactionOptimizeMinDiskFreeGB
+		fixed = true
+	}
+	if cfg.TransactionOptimizeWindowStartHour < 0 || cfg.TransactionOptimizeWindowStartHour > 23 {
+		cfg.TransactionOptimizeWindowStartHour = defaults.TransactionOptimizeWindowStartHour
+		fixed = true
+	}
+	if cfg.TransactionOptimizeWindowEndHour < 0 || cfg.TransactionOptimizeWindowEndHour > 23 {
+		cfg.TransactionOptimizeWindowEndHour = defaults.TransactionOptimizeWindowEndHour
+		fixed = true
+	}
+	if cfg.TransactionOptimizeTimeoutMinutes < 5 || cfg.TransactionOptimizeTimeoutMinutes > 1440 {
+		cfg.TransactionOptimizeTimeoutMinutes = defaults.TransactionOptimizeTimeoutMinutes
+		fixed = true
+	}
+
 	return fixed
 }
 
@@ -958,6 +1035,35 @@ func LoadConfig(path string) (*LsmTokensServerConfig, error) {
 		}
 		if raw.AgentSyntheticSessionMaxRequests > 0 {
 			cfg.AgentSyntheticSessionMaxRequests = raw.AgentSyntheticSessionMaxRequests
+		}
+		// 阶段DL: 交易分表自动碎片回收参数读取
+		// bool 与窗口小时数（0 是合法值）通过 rawBytesContainsField 区分「缺失」与「显式设置」
+		if rawBytesContainsField(data, "transactionOptimizeEnabled") {
+			cfg.TransactionOptimizeEnabled = raw.TransactionOptimizeEnabled
+		}
+		if raw.TransactionOptimizeMinFreeGB != 0 {
+			cfg.TransactionOptimizeMinFreeGB = raw.TransactionOptimizeMinFreeGB
+		}
+		if raw.TransactionOptimizeMinFreeRatioPct != 0 {
+			cfg.TransactionOptimizeMinFreeRatioPct = raw.TransactionOptimizeMinFreeRatioPct
+		}
+		if raw.TransactionOptimizeCooldownHours != 0 {
+			cfg.TransactionOptimizeCooldownHours = raw.TransactionOptimizeCooldownHours
+		}
+		if raw.TransactionOptimizeMaxPerRun != 0 {
+			cfg.TransactionOptimizeMaxPerRun = raw.TransactionOptimizeMaxPerRun
+		}
+		if raw.TransactionOptimizeMinDiskFreeGB != 0 {
+			cfg.TransactionOptimizeMinDiskFreeGB = raw.TransactionOptimizeMinDiskFreeGB
+		}
+		if rawBytesContainsField(data, "transactionOptimizeWindowStartHour") {
+			cfg.TransactionOptimizeWindowStartHour = raw.TransactionOptimizeWindowStartHour
+		}
+		if rawBytesContainsField(data, "transactionOptimizeWindowEndHour") {
+			cfg.TransactionOptimizeWindowEndHour = raw.TransactionOptimizeWindowEndHour
+		}
+		if raw.TransactionOptimizeTimeoutMinutes != 0 {
+			cfg.TransactionOptimizeTimeoutMinutes = raw.TransactionOptimizeTimeoutMinutes
 		}
 	} else {
 		fmt.Printf("[CONFIG] Failed to parse JSON config: %v, using defaults\n", err)

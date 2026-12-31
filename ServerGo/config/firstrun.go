@@ -265,6 +265,34 @@ func loadFromBytes(data []byte) (*LsmTokensServerConfig, error) {
 	if raw.AgentSyntheticSessionMaxRequests > 0 {
 		cfg.AgentSyntheticSessionMaxRequests = raw.AgentSyntheticSessionMaxRequests
 	}
+	// 阶段DL: 交易分表自动碎片回收参数读取（与 LoadConfig 保持一致）
+	if rawBytesContainsField(data, "transactionOptimizeEnabled") {
+		cfg.TransactionOptimizeEnabled = raw.TransactionOptimizeEnabled
+	}
+	if raw.TransactionOptimizeMinFreeGB != 0 {
+		cfg.TransactionOptimizeMinFreeGB = raw.TransactionOptimizeMinFreeGB
+	}
+	if raw.TransactionOptimizeMinFreeRatioPct != 0 {
+		cfg.TransactionOptimizeMinFreeRatioPct = raw.TransactionOptimizeMinFreeRatioPct
+	}
+	if raw.TransactionOptimizeCooldownHours != 0 {
+		cfg.TransactionOptimizeCooldownHours = raw.TransactionOptimizeCooldownHours
+	}
+	if raw.TransactionOptimizeMaxPerRun != 0 {
+		cfg.TransactionOptimizeMaxPerRun = raw.TransactionOptimizeMaxPerRun
+	}
+	if raw.TransactionOptimizeMinDiskFreeGB != 0 {
+		cfg.TransactionOptimizeMinDiskFreeGB = raw.TransactionOptimizeMinDiskFreeGB
+	}
+	if rawBytesContainsField(data, "transactionOptimizeWindowStartHour") {
+		cfg.TransactionOptimizeWindowStartHour = raw.TransactionOptimizeWindowStartHour
+	}
+	if rawBytesContainsField(data, "transactionOptimizeWindowEndHour") {
+		cfg.TransactionOptimizeWindowEndHour = raw.TransactionOptimizeWindowEndHour
+	}
+	if raw.TransactionOptimizeTimeoutMinutes != 0 {
+		cfg.TransactionOptimizeTimeoutMinutes = raw.TransactionOptimizeTimeoutMinutes
+	}
 	_ = validateAndFixConfig(cfg)
 	return cfg, nil
 }

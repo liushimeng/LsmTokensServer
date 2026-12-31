@@ -6,6 +6,7 @@ import PageHeader from '../components/PageHeader'
 import { usePersistedSpan } from '../shared/useListMemory'
 import { useI18n } from '../i18n'
 import { aggregateTables, spanDaysBetween, retentionJudgment, buildSubTableShares } from './cleanup-report/coverageStats'
+import OptimizeCard from './cleanup-report/OptimizeCard'
 import { buildDaySpanLevels, CLEANUP_REPORT_SPAN_DAYS } from '../shared/timeSpan'
 
 // 清理报告页专用档位（见 shared/timeSpan.js CLEANUP_REPORT_SPAN_DAYS 说明）
@@ -391,6 +392,9 @@ export default function CleanupReport() {
               </div>
             )}
           </div>
+
+          {/* 阶段DL：分表碎片优化（表重建）—— 仅管理端渲染，__APP_ROLE__ 编译期常量门控剔除出用户端产物 */}
+          {__APP_ROLE__ === 'manager' ? <OptimizeCard /> : null}
 
           <div className="card">
             <h3>{t('cleanup.cleanupDetails')}</h3>

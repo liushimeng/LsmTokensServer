@@ -38,11 +38,11 @@ import (
 //      删得完（status=partial）。只要还有分表 partial，冷却 cleanupResumeDelay 后
 //      立即续跑，直到全部分表 success —— 保留期才是真实生效的（见 transactionCleanupLoop）
 //
-// 历史备注（v2.0.x 起移除表重建）：
-//   早期版本在删除后会执行 ALTER TABLE ... ENGINE=InnoDB 重建表来释放磁盘
-//   空间。因重建风险高（大表锁表、磁盘写满）且必要性不足（InnoDB 内部空闲
-//   链表会复用已删除行空间），该功能已彻底移除。清理报告中的 freed_bytes
-//   字段保留但不再写入（恒为 0），用于兼容历史数据查询。
+// 存储碎片回收说明（v2.0.x 曾移除，20261231 阶段DL 重新设计引入）：
+//   v2.0.x 早期曾在清理后无条件 ALTER TABLE 重建，因风险被移除（freed_bytes 恒为 0）。
+//   2026-12-31 生产实证仅靠 InnoDB 空闲链表复用无法回收历史峰值留下的 321GB 空洞，
+//   阶段DL 在独立文件 mysql_http_agent_optimize.go 中以「阈值 + 低峰窗口 + 冷却 +
+//   磁盘预算预检 + LOCK=NONE」方式实现自动碎片重建，与保留期清理解耦运行。
 //
 // 数据流：8 张分表 × 每天 1 行报告 → 8 行/天，1 年 ≈ 2920 行可忽略
 // ============================================================================
@@ -115,6 +115,16 @@ func StartTransactionCleanupService(cfg *config.LsmTokensServerConfig) {
 	// 索引缺失不阻断启动：退化为「慢但可能成功」，下次重启再补建。
 	if err := EnsureCleanupCreatedAtIndex(cfg.DBMysqlSubTableNumber); err != nil {
 		logger.Printf("[WARNING] Failed to ensure cleanup scan index: %v", err)
+	}
+
+	// 阶段DL: 分表碎片自动回收（独立 goroutine，在线重建表以归还历史峰值占用的磁盘）
+	// 仅在数据清理服务启用时启动；手动触发走管理端 /TransactionOptimizeInterface。
+	if err := InitTransactionOptimizeReportTable(); err != nil {
+		logger.Printf("[WARNING] Failed to init transaction optimize report table: %v", err)
+	} else {
+		startTransactionOptimizeLoopOnce(cfg)
+		logger.Printf("[INIT] Transaction fragment optimize service started (enabled=%v, window=%02d:00-%02d:00)",
+			cfg.TransactionOptimizeEnabled, cfg.TransactionOptimizeWindowStartHour, cfg.TransactionOptimizeWindowEndHour)
 	}
 
 	go transactionCleanupLoop(cfg)
@@ -395,6 +405,8 @@ func runCleanupOnce(cfg *config.LsmTokensServerConfig) cleanupRunResult {
 	// v2.0.63: 清理完成后让分表元数据缓存过期，/CleanupReport 页面下一轮
 	// 访问能立刻看到删除后的最新行数（而不是等 10 分钟 TTL 自然过期）。
 	InvalidateSubTableInspector()
+	// 阶段DL: 清理完成后通知碎片回收模块做一次评估（非阻塞；仍须满足窗口/阈值/互斥才执行）
+	notifyOptimizeEvaluate()
 	return res
 }
 
